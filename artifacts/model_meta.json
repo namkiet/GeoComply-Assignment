@@ -1,0 +1,359 @@
+{
+  "model_version": "logreg-v1",
+  "model_type": "LogisticRegression",
+  "trained_at": "2026-12-07T03:38:19.319253+00:00",
+  "runtime": {
+    "python": "3.11.18",
+    "scikit_learn": "1.5.2",
+    "numpy": "1.26.4",
+    "pandas": "2.2.3",
+    "joblib": "1.4.2"
+  },
+  "dataset": {
+    "rows": 15368,
+    "positives": 646,
+    "positive_rate": 0.042035,
+    "unique_accounts": 140
+  },
+  "feature_columns": [
+    "handshake_ms",
+    "retry_count",
+    "session_duration_s",
+    "scan_duration_ms",
+    "visible_network_count",
+    "storage_free_ratio",
+    "ram_used_ratio",
+    "process_count",
+    "step_ratio",
+    "sensor_consistency",
+    "battery_level",
+    "utc_hour_sin",
+    "utc_hour_cos",
+    "is_night_utc",
+    "dow_sin",
+    "dow_cos",
+    "is_weekend",
+    "sp_n_sensors",
+    "sp_var_mean",
+    "sp_var_min",
+    "sp_var_max",
+    "sp_var_std",
+    "sp_n_total",
+    "sp_n_min",
+    "sp_n_mean",
+    "sp_mean_abs",
+    "has_sensor_accel",
+    "has_sensor_baro",
+    "has_sensor_grav",
+    "has_sensor_gyro",
+    "has_sensor_light",
+    "has_sensor_mag",
+    "has_sensor_prox",
+    "has_sensor_rot",
+    "perm_count",
+    "has_perm_accounts",
+    "has_perm_camera",
+    "has_perm_contacts",
+    "has_perm_loc_coarse",
+    "has_perm_loc_fine",
+    "has_perm_net_state",
+    "has_perm_phone_state",
+    "has_perm_sms",
+    "has_perm_storage_read",
+    "has_perm_wifi_state",
+    "ua_parse_ok",
+    "ua_os_mismatch",
+    "ua_build_mismatch",
+    "connection_type",
+    "os_family",
+    "app_build_channel",
+    "ua_format"
+  ],
+  "numeric_feature_count": 48,
+  "categorical_feature_count": 4,
+  "excluded_columns": [
+    "session_id",
+    "account_id",
+    "hour_of_day",
+    "noise_a",
+    "noise_b",
+    "noise_c",
+    "ua_version"
+  ],
+  "cv_group_5fold": {
+    "mean": {
+      "pr_auc": 0.91177,
+      "roc_auc": 0.98569,
+      "brier": 0.00924,
+      "log_loss": 0.03776
+    },
+    "std": {
+      "pr_auc": 0.03523,
+      "roc_auc": 0.00804,
+      "brier": 0.00343,
+      "log_loss": 0.01067
+    },
+    "oof": {
+      "pr_auc": 0.91665,
+      "roc_auc": 0.98649,
+      "brier": 0.00927,
+      "log_loss": 0.03785
+    },
+    "per_fold": [
+      {
+        "fold": 0,
+        "n_samples": 3151,
+        "n_pos": 173,
+        "pr_auc": 0.90557,
+        "roc_auc": 0.99004,
+        "brier": 0.01485,
+        "log_loss": 0.05168,
+        "n_accounts": 29
+      },
+      {
+        "fold": 1,
+        "n_samples": 3083,
+        "n_pos": 134,
+        "pr_auc": 0.96341,
+        "roc_auc": 0.99111,
+        "brier": 0.00417,
+        "log_loss": 0.02187,
+        "n_accounts": 28
+      },
+      {
+        "fold": 2,
+        "n_samples": 3070,
+        "n_pos": 117,
+        "pr_auc": 0.88696,
+        "roc_auc": 0.97032,
+        "brier": 0.00979,
+        "log_loss": 0.04564,
+        "n_accounts": 28
+      },
+      {
+        "fold": 3,
+        "n_samples": 3066,
+        "n_pos": 101,
+        "pr_auc": 0.86492,
+        "roc_auc": 0.9851,
+        "brier": 0.00933,
+        "log_loss": 0.03945,
+        "n_accounts": 28
+      },
+      {
+        "fold": 4,
+        "n_samples": 2998,
+        "n_pos": 121,
+        "pr_auc": 0.93801,
+        "roc_auc": 0.99189,
+        "brier": 0.00807,
+        "log_loss": 0.03015,
+        "n_accounts": 27
+      }
+    ]
+  },
+  "cv_ungrouped_5fold_contrast": {
+    "mean": {
+      "pr_auc": 0.9226,
+      "roc_auc": 0.98631,
+      "brier": 0.00873,
+      "log_loss": 0.03647
+    },
+    "std": {
+      "pr_auc": 0.00993,
+      "roc_auc": 0.00363,
+      "brier": 0.00103,
+      "log_loss": 0.00307
+    },
+    "oof": {
+      "pr_auc": 0.92161,
+      "roc_auc": 0.98619,
+      "brier": 0.00874,
+      "log_loss": 0.03647
+    },
+    "per_fold": [
+      {
+        "fold": 0,
+        "n_samples": 3074,
+        "n_pos": 129,
+        "pr_auc": 0.92653,
+        "roc_auc": 0.98404,
+        "brier": 0.00875,
+        "log_loss": 0.0361
+      },
+      {
+        "fold": 1,
+        "n_samples": 3074,
+        "n_pos": 129,
+        "pr_auc": 0.93193,
+        "roc_auc": 0.99255,
+        "brier": 0.00834,
+        "log_loss": 0.03248
+      },
+      {
+        "fold": 2,
+        "n_samples": 3074,
+        "n_pos": 130,
+        "pr_auc": 0.93233,
+        "roc_auc": 0.98311,
+        "brier": 0.00705,
+        "log_loss": 0.03391
+      },
+      {
+        "fold": 3,
+        "n_samples": 3073,
+        "n_pos": 129,
+        "pr_auc": 0.91512,
+        "roc_auc": 0.98357,
+        "brier": 0.00942,
+        "log_loss": 0.03934
+      },
+      {
+        "fold": 4,
+        "n_samples": 3073,
+        "n_pos": 129,
+        "pr_auc": 0.9071,
+        "roc_auc": 0.98829,
+        "brier": 0.01011,
+        "log_loss": 0.04051
+      }
+    ]
+  },
+  "cv_ungrouped_with_leakage_cols_contrast": {
+    "mean": {
+      "pr_auc": 0.92349,
+      "roc_auc": 0.98642,
+      "brier": 0.0086,
+      "log_loss": 0.03619
+    },
+    "std": {
+      "pr_auc": 0.00888,
+      "roc_auc": 0.00351,
+      "brier": 0.00097,
+      "log_loss": 0.00292
+    },
+    "oof": {
+      "pr_auc": 0.923,
+      "roc_auc": 0.98628,
+      "brier": 0.0086,
+      "log_loss": 0.03619
+    },
+    "per_fold": [
+      {
+        "fold": 0,
+        "n_samples": 3074,
+        "n_pos": 129,
+        "pr_auc": 0.92733,
+        "roc_auc": 0.9846,
+        "brier": 0.00871,
+        "log_loss": 0.03578
+      },
+      {
+        "fold": 1,
+        "n_samples": 3074,
+        "n_pos": 129,
+        "pr_auc": 0.93218,
+        "roc_auc": 0.99255,
+        "brier": 0.00821,
+        "log_loss": 0.03219
+      },
+      {
+        "fold": 2,
+        "n_samples": 3074,
+        "n_pos": 130,
+        "pr_auc": 0.93161,
+        "roc_auc": 0.98315,
+        "brier": 0.00699,
+        "log_loss": 0.03404
+      },
+      {
+        "fold": 3,
+        "n_samples": 3073,
+        "n_pos": 129,
+        "pr_auc": 0.91663,
+        "roc_auc": 0.98371,
+        "brier": 0.00924,
+        "log_loss": 0.03915
+      },
+      {
+        "fold": 4,
+        "n_samples": 3073,
+        "n_pos": 129,
+        "pr_auc": 0.90968,
+        "roc_auc": 0.9881,
+        "brier": 0.00984,
+        "log_loss": 0.0398
+      }
+    ]
+  },
+  "top_coefficients": {
+    "positive": [
+      {
+        "feature": "num__handshake_ms",
+        "coef": 1.23002
+      },
+      {
+        "feature": "num__retry_count",
+        "coef": 1.13214
+      },
+      {
+        "feature": "num__process_count",
+        "coef": 0.43642
+      },
+      {
+        "feature": "num__missingindicator_sensor_consistency",
+        "coef": 0.40933
+      },
+      {
+        "feature": "cat__connection_type_ethernet",
+        "coef": 0.29131
+      },
+      {
+        "feature": "num__perm_count",
+        "coef": 0.28049
+      },
+      {
+        "feature": "num__is_night_utc",
+        "coef": 0.26479
+      },
+      {
+        "feature": "num__sp_n_mean",
+        "coef": 0.18751
+      }
+    ],
+    "negative": [
+      {
+        "feature": "num__sensor_consistency",
+        "coef": -1.59892
+      },
+      {
+        "feature": "num__sp_var_mean",
+        "coef": -1.18599
+      },
+      {
+        "feature": "cat__os_family_os_c",
+        "coef": -0.34236
+      },
+      {
+        "feature": "num__visible_network_count",
+        "coef": -0.33336
+      },
+      {
+        "feature": "num__storage_free_ratio",
+        "coef": -0.27333
+      },
+      {
+        "feature": "num__is_weekend",
+        "coef": -0.26746
+      },
+      {
+        "feature": "cat__connection_type_cellular",
+        "coef": -0.26443
+      },
+      {
+        "feature": "num__sp_n_total",
+        "coef": -0.21619
+      }
+    ]
+  }
+}
