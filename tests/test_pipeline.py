@@ -13,8 +13,10 @@ import pytest
 import redis
 
 from src.config import Config, load_config
+from src.dashboard import _ReplayState, make_handler
 from src.pipeline.consumer import load_and_validate_model, run_consumer, score_raw_message
 from src.pipeline.producer import replay_stream
+from src.ui_data import build_dashboard_payload
 
 
 class _FakeRedis:
@@ -29,6 +31,9 @@ class _FakeRedis:
 
     def ping(self) -> bool:
         return True
+
+    def xlen(self, name: str) -> int:
+        return len(self.streams.get(name, []))
 
     def xadd(self, name: str, fields: dict[str, Any], maxlen: int | None = None, approximate: bool = True) -> str:
         self._seq += 1
@@ -174,12 +179,19 @@ def test_malformed_records_and_corrupt_envelope_quarantined_to_dlq(tmp_path: Pat
 
     dlq_entries = [json.loads(line) for line in cfg.output_dlq_path.read_text(encoding="utf-8").splitlines()]
     assert [e["session_id"] for e in dlq_entries] == ["bad_ts", "bad_json", "bad_retry", "bad_hs", "bad_env"]
-    assert [e["error_type"] for e in dlq_entries] == [
-        "missing_event_ts",
-        "invalid_sensor_payload",
-        "invalid_retry_count",
-        "invalid_handshake_ms",
-        "invalid_envelope",
+    assert [e["error_category"] for e in dlq_entries] == [
+        "missing_required_field",
+        "invalid_json_payload",
+        "invalid_numeric_format",
+        "missing_required_field",
+        "invalid_stream_envelope",
+    ]
+    assert [e["field"] for e in dlq_entries] == [
+        "event_ts",
+        "sensor_payload",
+        "retry_count",
+        "handshake_ms",
+        "payload",
     ]
 
 
@@ -219,4 +231,58 @@ def test_full_stream_replay_end_to_end_with_fake_redis(tmp_path: Path):
     # Verify score_raw_message directly with loaded model
     model = joblib.load("artifacts/model.joblib")
     scored, dlq = score_raw_message({"session_id": "x"}, model, "logreg-v1")
-    assert scored is None and dlq is not None and dlq["error_type"] == "invalid_envelope"
+    assert scored is None and dlq is not None and dlq["error_category"] == "invalid_stream_envelope"
+
+
+def test_dashboard_payload_system_load_and_grouped_dlq(tmp_path: Path):
+    fake = _FakeRedis()
+    cfg = _make_cfg(
+        tmp_path,
+        Path("data/stream_sessions.csv"),
+        Path("artifacts/model.joblib"),
+        Path("artifacts/model_meta.json"),
+    )
+    replay_stream(cfg, redis_client=fake)
+    run_consumer(cfg, redis_client=fake)
+
+    payload = build_dashboard_payload(cfg, redis_client=fake)
+    assert payload["redis"]["connected"] is True
+    assert "cpu_count" in payload["system"]
+    assert payload["scored"]["total"] == 4422
+    assert payload["dlq"]["total"] == 8
+    assert payload["dlq"]["by_category"] == {
+        "missing_required_field": 2,
+        "invalid_json_payload": 2,
+        "invalid_numeric_format": 4,
+    }
+    assert payload["dlq"]["fields_by_category"]["invalid_numeric_format"] == {
+        "handshake_ms": 2,
+        "retry_count": 2,
+    }
+    assert len(payload["scored"]["histogram"]) == 10
+    assert len(payload["scored"]["top_accounts"]) == 10
+
+    # Verify live HTTP dashboard serves GET / and GET /api/data with job history
+    from http.server import ThreadingHTTPServer
+    import threading
+    import urllib.request
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(cfg, _ReplayState()))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.status == 200
+            html_bytes = resp.read()
+            assert b"LIVE DASHBOARD" in html_bytes
+            assert b"System Load" in html_bytes
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/data") as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body["scored"]["total"] == 4422
+            assert body["dlq"]["total"] == 8
+            assert len(body["job"]["history"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()

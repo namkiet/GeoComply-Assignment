@@ -1,4 +1,4 @@
-"""Shared feature extraction and strict record validation for training and streaming."""
+"""Shared feature extraction and schema-driven format validation for training and streaming."""
 
 from __future__ import annotations
 
@@ -60,15 +60,20 @@ CATEGORICAL_FEATURE_COLS: tuple[str, ...] = (
     "ua_format",
 )
 
-# Bounded ratios in [0, 1] and non-negative numeric columns for boundary validation.
-_UNIT_INTERVAL_COLS = frozenset({
-    "sensor_consistency",
-    "battery_level",
-    "storage_free_ratio",
-    "ram_used_ratio",
-    "step_ratio",
-})
-_NON_NEGATIVE_COLS = frozenset(REQUIRED_NUMERIC_COLS) | frozenset(OPTIONAL_NUMERIC_COLS)
+# Uniform domain bounds checked for any numeric field in the schema: (min, max_or_None).
+_NUMERIC_BOUNDS: dict[str, tuple[float, float | None]] = {
+    "handshake_ms": (0.0, None),
+    "retry_count": (0.0, None),
+    "session_duration_s": (0.0, None),
+    "scan_duration_ms": (0.0, None),
+    "visible_network_count": (0.0, None),
+    "process_count": (0.0, None),
+    "step_ratio": (0.0, 1.0),
+    "storage_free_ratio": (0.0, 1.0),
+    "ram_used_ratio": (0.0, 1.0),
+    "sensor_consistency": (0.0, 1.0),
+    "battery_level": (0.0, 1.0),
+}
 
 # Intentionally excluded columns (confirmed in EDA):
 # - ua_version / ua_major: 100% constant per account_id (group-leakage fingerprint).
@@ -112,7 +117,6 @@ ALL_FEATURE_COLS: tuple[str, ...] = (
 )
 
 _UA_PATTERNS: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
-    # (format_name, regex, os_group_idx, build_group_idx)
     ("fmt1", re.compile(r"^gcapp-(\d+)\.(\d+)\.(\d+)-(\w+)\s+(\w+)$"), 5, 4),
     ("fmt2", re.compile(r"^GCApp/(\d+)\.(\d+)\.(\d+)\s+\((\w+);\s*build=(\w+)\)$"), 4, 5),
     ("fmt3", re.compile(r"^(\w+)\s+GCApp\s+v(\d+)\.(\d+)\.(\d+)\s+\[(\w+)\]$"), 1, 5),
@@ -120,12 +124,13 @@ _UA_PATTERNS: tuple[tuple[str, re.Pattern[str], int, int], ...] = (
 
 
 class FeatureValidationError(ValueError):
-    """Raised when a session record fails schema, type, or payload validation."""
+    """Raised when a session record violates schema, type, range, or payload format rules."""
 
-    def __init__(self, reason: str, detail: str) -> None:
-        self.reason = reason
+    def __init__(self, category: str, field: str, detail: str) -> None:
+        self.category = category
+        self.field = field
         self.detail = detail
-        super().__init__(f"{reason}: {detail}")
+        super().__init__(f"{category} [{field}]: {detail}")
 
 
 def _is_missing(value: Any) -> bool:
@@ -144,10 +149,10 @@ def _is_missing(value: Any) -> bool:
 def _require_non_empty_str(record: Mapping[str, Any], field: str) -> str:
     val = record.get(field)
     if _is_missing(val):
-        raise FeatureValidationError(f"missing_{field}", f"Field '{field}' is missing or empty")
+        raise FeatureValidationError("missing_required_field", field, f"Field '{field}' is missing or empty")
     text = str(val).strip()
     if not text:
-        raise FeatureValidationError(f"missing_{field}", f"Field '{field}' is blank")
+        raise FeatureValidationError("missing_required_field", field, f"Field '{field}' is blank")
     return text
 
 
@@ -155,17 +160,22 @@ def _parse_float(value: Any, field: str, allow_missing: bool) -> float:
     if _is_missing(value):
         if allow_missing:
             return float("nan")
-        raise FeatureValidationError(f"invalid_{field}", f"Required numeric '{field}' is missing")
+        raise FeatureValidationError("missing_required_field", field, f"Required numeric '{field}' is missing")
     try:
         num = float(value)
     except (TypeError, ValueError) as exc:
-        raise FeatureValidationError(f"invalid_{field}", f"Cannot parse '{field}'={value!r} as float") from exc
+        raise FeatureValidationError(
+            "invalid_numeric_format", field, f"Cannot parse '{field}'={value!r} as float"
+        ) from exc
     if not math.isfinite(num):
-        raise FeatureValidationError(f"invalid_{field}", f"Non-finite '{field}'={value!r}")
-    if field in _NON_NEGATIVE_COLS and num < 0.0:
-        raise FeatureValidationError(f"out_of_range_{field}", f"Negative '{field}'={num}")
-    if field in _UNIT_INTERVAL_COLS and num > 1.0:
-        raise FeatureValidationError(f"out_of_range_{field}", f"Ratio '{field}'={num} exceeds 1.0")
+        raise FeatureValidationError("invalid_numeric_format", field, f"Non-finite '{field}'={value!r}")
+
+    if field in _NUMERIC_BOUNDS:
+        lo, hi = _NUMERIC_BOUNDS[field]
+        if num < lo or (hi is not None and num > hi):
+            raise FeatureValidationError(
+                "out_of_range_value", field, f"'{field}'={num} outside valid range [{lo}, {hi}]"
+            )
     return num
 
 
@@ -176,7 +186,9 @@ def parse_event_ts(raw_ts: Any) -> dict[str, float]:
     try:
         dt = datetime.fromisoformat(normalized)
     except ValueError as exc:
-        raise FeatureValidationError("invalid_event_ts", f"Malformed timestamp {raw_ts!r}") from exc
+        raise FeatureValidationError(
+            "invalid_timestamp_format", "event_ts", f"Malformed ISO-8601 timestamp {raw_ts!r}"
+        ) from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     else:
@@ -202,10 +214,14 @@ def parse_sensor_payload(raw_payload: Any) -> dict[str, float]:
     try:
         payload = json.loads(payload_str)
     except (json.JSONDecodeError, TypeError) as exc:
-        raise FeatureValidationError("invalid_sensor_payload", "Truncated or invalid JSON") from exc
+        raise FeatureValidationError(
+            "invalid_json_payload", "sensor_payload", "Truncated or invalid JSON"
+        ) from exc
 
     if not isinstance(payload, dict) or len(payload) == 0:
-        raise FeatureValidationError("invalid_sensor_payload", "Payload must be a non-empty JSON object")
+        raise FeatureValidationError(
+            "invalid_json_payload", "sensor_payload", "Payload must be a non-empty JSON object"
+        )
 
     vars_list: list[float] = []
     n_list: list[float] = []
@@ -213,17 +229,21 @@ def parse_sensor_payload(raw_payload: Any) -> dict[str, float]:
 
     for sensor_name, stats in payload.items():
         if not isinstance(stats, dict):
-            raise FeatureValidationError("invalid_sensor_payload", f"Sensor '{sensor_name}' entry is not an object")
+            raise FeatureValidationError(
+                "invalid_json_payload", "sensor_payload", f"Sensor '{sensor_name}' entry is not an object"
+            )
         for req_key in ("mean", "var", "n"):
             if req_key not in stats:
                 raise FeatureValidationError(
-                    "invalid_sensor_payload", f"Sensor '{sensor_name}' missing key '{req_key}'"
+                    "invalid_json_payload", "sensor_payload", f"Sensor '{sensor_name}' missing key '{req_key}'"
                 )
-        mean_val = _parse_float(stats["mean"], f"sensor_{sensor_name}_mean", allow_missing=False)
-        var_val = _parse_float(stats["var"], f"sensor_{sensor_name}_var", allow_missing=False)
-        n_val = _parse_float(stats["n"], f"sensor_{sensor_name}_n", allow_missing=False)
+        mean_val = _parse_float(stats["mean"], f"sensor_payload.{sensor_name}.mean", allow_missing=False)
+        var_val = _parse_float(stats["var"], f"sensor_payload.{sensor_name}.var", allow_missing=False)
+        n_val = _parse_float(stats["n"], f"sensor_payload.{sensor_name}.n", allow_missing=False)
         if var_val < 0.0 or n_val < 0.0:
-            raise FeatureValidationError("invalid_sensor_payload", f"Negative var/n in sensor '{sensor_name}'")
+            raise FeatureValidationError(
+                "out_of_range_value", "sensor_payload", f"Negative var/n in sensor '{sensor_name}'"
+            )
         vars_list.append(var_val)
         n_list.append(n_val)
         abs_means.append(abs(mean_val))
@@ -251,7 +271,9 @@ def parse_granted_permissions(raw_perms: Any) -> dict[str, float]:
     perms_str = _require_non_empty_str({"granted_permissions": raw_perms}, "granted_permissions")
     tokens = {tok.strip().lower() for tok in perms_str.split(";") if tok.strip()}
     if not tokens:
-        raise FeatureValidationError("invalid_granted_permissions", "No permissions found")
+        raise FeatureValidationError(
+            "invalid_list_format", "granted_permissions", "No permissions found after splitting ';'"
+        )
     feats: dict[str, float] = {"perm_count": float(len(tokens))}
     for perm in PERMISSION_NAMES:
         feats[f"has_perm_{perm.replace('.', '_')}"] = 1.0 if perm in tokens else 0.0

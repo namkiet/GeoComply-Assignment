@@ -46,3 +46,28 @@ services:
       STREAM_MAXLEN: ${STREAM_MAXLEN:-10000}
     volumes:
       - ./data:/app/data:ro
+
+  dashboard:
+    image: session-risk-pipeline:latest
+    build: .
+    profiles: ["ui"]
+    command: ["python", "-m", "src.dashboard"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "${UI_PORT:-8501}:8501"
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      UI_HOST: 0.0.0.0
+      UI_PORT: 8501
+      MODEL_PATH: artifacts/model.joblib
+      MODEL_META_PATH: artifacts/model_meta.json
+      OUTPUT_SCORED_PATH: output/scored_sessions.csv
+      OUTPUT_DLQ_PATH: output/dead_letter.jsonl
+      STREAM_DATA_PATH: data/stream_sessions.csv
+    volumes:
+      - ./output:/app/output
+      - ./artifacts:/app/artifacts:ro
+      - ./data:/app/data:ro

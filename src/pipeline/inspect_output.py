@@ -1,8 +1,8 @@
-"""Inspect scored session outputs and quarantined DLQ records."""
+"""Inspect scored session outputs and quarantined DLQ records grouped by error category."""
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 
 import pandas as pd
@@ -43,11 +43,19 @@ def inspect_outputs(cfg: Config | None = None) -> None:
         ]
         print(f"File          : {cfg.output_dlq_path}")
         print(f"Total DLQ rows: {len(entries)}")
-        counts = Counter(e.get("error_type", "unknown") for e in entries)
-        print("By error_type :", dict(counts))
-        print("\nQuarantined records:")
+        cat_counts = Counter(e.get("error_category", "unknown") for e in entries)
+        print("By category   :", dict(cat_counts))
+
+        grouped: dict[str, list[dict]] = defaultdict(list)
         for e in entries:
-            print(f"  - {e.get('session_id')}: {e.get('error_type')} | {e.get('error_detail')}")
+            grouped[e.get("error_category", "unknown")].append(e)
+
+        print("\nQuarantined records by error_category:")
+        for category, items in grouped.items():
+            fields = dict(Counter(i.get("field", "unknown") for i in items))
+            print(f"  [{category}] ({len(items)} rows, fields={fields})")
+            for item in items:
+                print(f"    - {item.get('session_id')} ({item.get('field')}): {item.get('error_detail')}")
     else:
         print(f"No DLQ output found at {cfg.output_dlq_path}")
 

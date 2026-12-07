@@ -69,7 +69,7 @@ def test_client_ua_all_three_formats_and_mismatches():
     unknown = parse_client_ua("CustomAgent/9.9", "os_a", "stable")
     assert unknown == {"ua_format": "other", "ua_parse_ok": 0.0, "ua_os_mismatch": 0.0, "ua_build_mismatch": 0.0}
 
-    with pytest.raises(FeatureValidationError, match="missing_client_ua"):
+    with pytest.raises(FeatureValidationError, match="missing_required_field"):
         parse_client_ua("   ", "os_a", "stable")
 
 
@@ -89,9 +89,12 @@ def test_sensor_payload_stats_and_invalid_cases():
     assert feats["has_sensor_rot"] == 1.0
     assert feats["has_sensor_gyro"] == 0.0
 
-    for bad in ['{"accel":{"mean":0.1,', "{}", '{"accel":{"mean":0.1}}', '{"accel":{"mean":0.1,"var":-0.5,"n":5}}']:
-        with pytest.raises(FeatureValidationError, match="invalid_sensor_payload"):
+    for bad in ['{"accel":{"mean":0.1,', "{}", '{"accel":{"mean":0.1}}']:
+        with pytest.raises(FeatureValidationError, match="invalid_json_payload"):
             parse_sensor_payload(bad)
+
+    with pytest.raises(FeatureValidationError, match="out_of_range_value"):
+        parse_sensor_payload('{"accel":{"mean":0.1,"var":-0.5,"n":5}}')
 
 
 def test_granted_permissions_and_unseen_token():
@@ -101,7 +104,7 @@ def test_granted_permissions_and_unseen_token():
     assert feats["has_perm_loc_fine"] == 1.0
     assert feats["has_perm_sms"] == 0.0
 
-    with pytest.raises(FeatureValidationError, match="missing_granted_permissions"):
+    with pytest.raises(FeatureValidationError, match="missing_required_field"):
         parse_granted_permissions("")
 
 
@@ -116,9 +119,10 @@ def test_event_ts_cyclical_and_night_boundaries():
     assert midnight["utc_hour_cos"] == pytest.approx(1.0, abs=1e-9)
     assert midnight["is_weekend"] == 1.0
 
-    for bad in [None, "", "not-a-timestamp"]:
-        with pytest.raises(FeatureValidationError):
-            parse_event_ts(bad)
+    with pytest.raises(FeatureValidationError, match="missing_required_field"):
+        parse_event_ts(None)
+    with pytest.raises(FeatureValidationError, match="invalid_timestamp_format"):
+        parse_event_ts("not-a-timestamp")
 
 
 def test_numeric_boundaries_and_optional_nulls():
@@ -131,18 +135,28 @@ def test_numeric_boundaries_and_optional_nulls():
 
     bad_retry = _valid_record()
     bad_retry["retry_count"] = "-"
-    with pytest.raises(FeatureValidationError, match="invalid_retry_count"):
+    with pytest.raises(FeatureValidationError, match="invalid_numeric_format"):
         extract_session_features(bad_retry)
+
+    bad_proc = _valid_record()
+    bad_proc["process_count"] = "corrupt"
+    with pytest.raises(FeatureValidationError, match="invalid_numeric_format"):
+        extract_session_features(bad_proc)
 
     bad_hs = _valid_record()
     bad_hs["handshake_ms"] = float("nan")
-    with pytest.raises(FeatureValidationError, match="invalid_handshake_ms"):
+    with pytest.raises(FeatureValidationError, match="missing_required_field"):
         extract_session_features(bad_hs)
 
     bad_opt = _valid_record()
     bad_opt["battery_level"] = 1.5
-    with pytest.raises(FeatureValidationError, match="out_of_range_battery_level"):
+    with pytest.raises(FeatureValidationError, match="out_of_range_value"):
         extract_session_features(bad_opt)
+
+    bad_ram = _valid_record()
+    bad_ram["ram_used_ratio"] = -0.1
+    with pytest.raises(FeatureValidationError, match="out_of_range_value"):
+        extract_session_features(bad_ram)
 
 
 def test_train_serve_feature_parity():

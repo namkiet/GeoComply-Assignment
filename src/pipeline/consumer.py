@@ -12,7 +12,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import joblib
 import pandas as pd
@@ -86,6 +86,24 @@ def load_and_validate_model(model_path: Path, meta_path: Path | None = None) -> 
     return model, model_version
 
 
+def _make_dlq_entry(
+    session_id: str,
+    category: str,
+    field: str,
+    detail: str,
+    raw_record: Any,
+    now_iso: str,
+) -> dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "error_category": category,
+        "field": field,
+        "error_detail": detail,
+        "raw_record": raw_record,
+        "quarantined_at": now_iso,
+    }
+
+
 def score_raw_message(
     raw_fields: Mapping[str, Any],
     model: Any,
@@ -97,45 +115,49 @@ def score_raw_message(
     raw_payload = raw_fields.get("payload")
 
     if not isinstance(raw_payload, str) or not raw_payload.strip():
-        return None, {
-            "session_id": envelope_sid,
-            "error_type": "invalid_envelope",
-            "error_detail": "Missing or empty 'payload' field in stream message",
-            "raw_record": dict(raw_fields),
-            "quarantined_at": now_iso,
-        }
+        return None, _make_dlq_entry(
+            envelope_sid,
+            "invalid_stream_envelope",
+            "payload",
+            "Missing or empty 'payload' field in stream message",
+            dict(raw_fields),
+            now_iso,
+        )
 
     try:
         raw_record = json.loads(raw_payload)
     except json.JSONDecodeError as exc:
-        return None, {
-            "session_id": envelope_sid,
-            "error_type": "invalid_envelope",
-            "error_detail": f"Corrupt JSON envelope: {exc}",
-            "raw_record": raw_payload,
-            "quarantined_at": now_iso,
-        }
+        return None, _make_dlq_entry(
+            envelope_sid,
+            "invalid_stream_envelope",
+            "payload",
+            f"Corrupt JSON envelope: {exc}",
+            raw_payload,
+            now_iso,
+        )
 
     if not isinstance(raw_record, dict):
-        return None, {
-            "session_id": envelope_sid,
-            "error_type": "invalid_envelope",
-            "error_detail": "Decoded payload is not a JSON object",
-            "raw_record": raw_record,
-            "quarantined_at": now_iso,
-        }
+        return None, _make_dlq_entry(
+            envelope_sid,
+            "invalid_stream_envelope",
+            "payload",
+            "Decoded payload is not a JSON object",
+            raw_record,
+            now_iso,
+        )
 
     sid = str(raw_record.get("session_id") or envelope_sid)
     try:
         features = extract_session_features(raw_record)
     except FeatureValidationError as exc:
-        return None, {
-            "session_id": sid,
-            "error_type": exc.reason,
-            "error_detail": exc.detail,
-            "raw_record": raw_record,
-            "quarantined_at": now_iso,
-        }
+        return None, _make_dlq_entry(
+            sid,
+            exc.category,
+            exc.field,
+            exc.detail,
+            raw_record,
+            now_iso,
+        )
 
     try:
         row_df = pd.DataFrame([features], columns=list(ALL_FEATURE_COLS))
@@ -143,13 +165,14 @@ def score_raw_message(
         if not math.isfinite(risk_score) or not (0.0 <= risk_score <= 1.0):
             raise ValueError(f"Non-probability risk_score={risk_score}")
     except Exception as exc:
-        return None, {
-            "session_id": sid,
-            "error_type": "inference_error",
-            "error_detail": str(exc),
-            "raw_record": raw_record,
-            "quarantined_at": now_iso,
-        }
+        return None, _make_dlq_entry(
+            sid,
+            "inference_error",
+            "model",
+            str(exc),
+            raw_record,
+            now_iso,
+        )
 
     scored = {
         "session_id": str(raw_record["session_id"]),
@@ -170,7 +193,11 @@ def _ensure_consumer_group(client: Any, stream_key: str, group_name: str) -> Non
             raise
 
 
-def run_consumer(cfg: Config | None = None, redis_client: Any = None) -> dict[str, int]:
+def run_consumer(
+    cfg: Config | None = None,
+    redis_client: Any = None,
+    on_batch: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, int]:
     """Consume sessions from Redis Stream, write scores, and quarantine malformed records."""
     cfg = cfg or load_config()
     model, model_version = load_and_validate_model(cfg.model_path, cfg.model_meta_path)
@@ -231,9 +258,12 @@ def run_consumer(cfg: Config | None = None, redis_client: Any = None) -> dict[st
 
             received_any = True
             idle_polls = 0
+            batch_t0 = time.perf_counter()
+            batch_msgs = 0
 
             for _stream_name, messages in entries:
                 for msg_id, raw_fields in messages:
+                    batch_msgs += 1
                     scored, dlq_entry = score_raw_message(raw_fields, model, model_version)
                     if scored is not None:
                         writer.writerow(scored)
@@ -241,16 +271,18 @@ def run_consumer(cfg: Config | None = None, redis_client: Any = None) -> dict[st
                     elif dlq_entry is not None:
                         dlq_count += 1
                         logger.warning(
-                            "Quarantined session_id=%s reason=%s detail=%s",
+                            "Quarantined session_id=%s category=%s field=%s detail=%s",
                             dlq_entry["session_id"],
-                            dlq_entry["error_type"],
+                            dlq_entry["error_category"],
+                            dlq_entry["field"],
                             dlq_entry["error_detail"],
                         )
                         client.xadd(
                             cfg.dlq_stream_key,
                             {
                                 "session_id": dlq_entry["session_id"],
-                                "error_type": dlq_entry["error_type"],
+                                "error_category": dlq_entry["error_category"],
+                                "field": dlq_entry["field"],
                                 "payload": json.dumps(dlq_entry, ensure_ascii=False),
                             },
                             maxlen=cfg.stream_maxlen,
@@ -261,6 +293,18 @@ def run_consumer(cfg: Config | None = None, redis_client: Any = None) -> dict[st
 
             csv_f.flush()
             dlq_f.flush()
+            if on_batch is not None and batch_msgs > 0:
+                elapsed_now = max(time.monotonic() - t_start, 1e-6)
+                batch_ms = (time.perf_counter() - batch_t0) * 1000.0
+                on_batch({
+                    "scored": scored_count,
+                    "dlq": dlq_count,
+                    "total": scored_count + dlq_count,
+                    "elapsed_s": round(elapsed_now, 2),
+                    "throughput_msg_s": round((scored_count + dlq_count) / elapsed_now, 1),
+                    "last_batch_ms": round(batch_ms, 2),
+                    "avg_msg_ms": round(batch_ms / batch_msgs, 2),
+                })
 
     elapsed = max(time.monotonic() - t_start, 1e-6)
     total = scored_count + dlq_count

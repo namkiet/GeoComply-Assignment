@@ -64,15 +64,15 @@ make down
    ```text
    INFO [producer] Replay complete: published 4430 sessions to 'sessions:raw' in ~0.7s
    ```
-3. **`scorer`** logs structured warnings for the **8** malformed records, isolates them, and finishes cleanly (`exit 0`) once the stream drains:
+3. **`scorer`** logs structured warnings for the **8** malformed records, isolates them into general format-error categories (`missing_required_field`, `invalid_json_payload`, `invalid_numeric_format`), and finishes cleanly (`exit 0`) once the stream drains:
    ```text
-   WARNING [scorer] Quarantined session_id=h_001175 reason=missing_event_ts ...
+   WARNING [scorer] Quarantined session_id=h_001175 category=missing_required_field field=event_ts ...
    ...
    INFO [scorer] Scorer finished: scored=4422 dlq=8 total=4430 elapsed=~22s throughput=~200 msg/s
    ```
 4. Two inspectable output files are written under `output/`:
    - `output/scored_sessions.csv`: **4,422** rows (`session_id`, `account_id`, `event_ts`, `risk_score`, `model_version`, `scored_at`), with ~214 sessions (`4.84%`) scoring `>= 0.5`.
-   - `output/dead_letter.jsonl`: **8** quarantined malformed records (`missing_event_ts`: 2, `invalid_sensor_payload`: 2, `invalid_handshake_ms`: 2, `invalid_retry_count`: 2).
+   - `output/dead_letter.jsonl`: **8** quarantined malformed records grouped by `error_category` (`invalid_numeric_format`: 4, `missing_required_field`: 2, `invalid_json_payload`: 2).
 
 ### Makefile targets & environment variables
 
@@ -82,6 +82,7 @@ make down
 | `make inspect` | Print scored distribution, top-10 riskiest sessions, and DLQ breakdown |
 | `make test` | Run `pytest` inside the pinned Python 3.11 container |
 | `make train` | Retrain `artifacts/model.joblib` & `artifacts/model_meta.json` (not required to run) |
+| `make ui` | *(Optional)* Start Redis + live web dashboard at `http://localhost:8501` (with stream replay, system load & grouped DLQ) |
 | `make down` | Stop containers and remove Redis volumes |
 | `make clean` | Run `make down` and delete generated files in `output/` |
 
@@ -165,7 +166,7 @@ Measured in `artifacts/model_meta.json`:
 - On startup, `consumer.py` calls `load_and_validate_model()`, which verifies file readability, `predict_proba` interface, `feature_columns` alignment with `src/features.py`, and a 1-row smoke inference before subscribing to Redis.
 
 ### Failure behavior
-- **Malformed record** (missing `event_ts` / `handshake_ms`, truncated JSON `sensor_payload`, non-numeric `retry_count="-"`, or corrupt stream envelope): Caught per-message by `score_raw_message()` via `FeatureValidationError`. The worker logs a warning, writes the raw payload + `error_type` + `error_detail` to both Redis `sessions:dlq` and `output/dead_letter.jsonl`, `XACK`s the message so it never blocks the consumer group, and continues immediately.
+- **Malformed record** (missing required fields, malformed timestamps, invalid/truncated JSON payloads, non-numeric values, out-of-range ratios/counts, or corrupt stream envelopes): Caught generically per-message by `score_raw_message()` via schema-driven `FeatureValidationError(category, field, detail)`. The worker logs a warning, writes the raw payload + `error_category` + `field` + `error_detail` to both Redis `sessions:dlq` and `output/dead_letter.jsonl`, `XACK`s the message so it never blocks the consumer group, and continues immediately.
 - **Model fails to load** (missing file, corrupt pickle/joblib, schema mismatch): **Fail-fast at startup** — `consumer.py` logs an error and exits with status `1` *before* creating the consumer group or calling `XREADGROUP`, leaving messages safely buffered in Redis.
 - **Consumer falls behind:** Redis buffers unread entries in `sessions:raw` up to `STREAM_MAXLEN` (bounding memory). Because consumption uses a consumer group (`scorer-group`), additional workers can be scaled horizontally (`docker compose up --scale scorer=3` with distinct `CONSUMER_NAME`s) to share load; if a worker crashes mid-batch, unacknowledged messages remain in Redis's Pending Entries List (PEL) for recovery.
 
