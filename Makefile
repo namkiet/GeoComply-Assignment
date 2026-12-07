@@ -21,7 +21,7 @@ inspect:
 	docker compose run --rm --no-deps scorer python -m src.pipeline.inspect_output
 
 test:
-	docker compose run --rm --no-deps scorer pytest -v
+	docker compose run --rm --no-deps scorer python -m pytest -v
 
 train:
 	docker compose run --rm --no-deps -v "$(CURDIR)/artifacts:/app/artifacts" -v "$(CURDIR)/data:/app/data:ro" scorer python -m src.train
