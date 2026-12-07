@@ -8,6 +8,7 @@ services:
       retries: 15
 
   scorer:
+    image: session-risk-pipeline:latest
     build: .
     command: ["python", "-m", "src.pipeline.consumer"]
     depends_on:
@@ -27,9 +28,11 @@ services:
       BATCH_SIZE: ${BATCH_SIZE:-64}
     volumes:
       - ./output:/app/output
-      - ./artifacts:/app/artifacts:ro
+      - ./artifacts:/app/artifacts
+      - ./data:/app/data:ro
 
   producer:
+    image: session-risk-pipeline:latest
     build: .
     command: ["python", "-m", "src.pipeline.producer"]
     depends_on:

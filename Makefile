@@ -21,10 +21,12 @@ inspect:
 	docker compose run --rm --no-deps scorer python -m src.pipeline.inspect_output
 
 test:
+	docker compose build scorer
 	docker compose run --rm --no-deps scorer python -m pytest -v
 
 train:
-	docker compose run --rm --no-deps -v "$(CURDIR)/artifacts:/app/artifacts" -v "$(CURDIR)/data:/app/data:ro" scorer python -m src.train
+	docker compose build scorer
+	docker compose run --rm --no-deps scorer python -m src.train
 
 down:
 	docker compose down -v --remove-orphans
