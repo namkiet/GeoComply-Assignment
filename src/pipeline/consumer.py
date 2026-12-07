@@ -1,0 +1,287 @@
+"""Redis Streams consumer group worker for session risk scoring with DLQ isolation."""
+
+from __future__ import annotations
+
+import csv
+from datetime import datetime, timezone
+import json
+import logging
+import math
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+from typing import Any, Mapping
+
+import joblib
+import pandas as pd
+import redis
+
+from src.config import Config, load_config
+from src.features import ALL_FEATURE_COLS, FeatureValidationError, extract_session_features
+from src.pipeline.producer import connect_redis
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("scorer")
+
+SCORED_FIELDNAMES = [
+    "session_id",
+    "account_id",
+    "event_ts",
+    "risk_score",
+    "model_version",
+    "scored_at",
+]
+
+
+def _smoke_row() -> pd.DataFrame:
+    row: dict[str, Any] = {col: 0.0 for col in ALL_FEATURE_COLS}
+    row["connection_type"] = "wifi"
+    row["os_family"] = "os_a"
+    row["app_build_channel"] = "stable"
+    row["ua_format"] = "fmt1"
+    return pd.DataFrame([row], columns=list(ALL_FEATURE_COLS))
+
+
+def load_and_validate_model(model_path: Path, meta_path: Path | None = None) -> tuple[Any, str]:
+    """Fail-fast model loader and schema/smoke check run prior to consuming."""
+    if not model_path.exists():
+        raise RuntimeError(f"Model artifact not found: {model_path}")
+    try:
+        model = joblib.load(model_path)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load model artifact from {model_path}: {exc}") from exc
+
+    if not hasattr(model, "predict_proba"):
+        raise RuntimeError(f"Loaded object at {model_path} does not expose predict_proba")
+
+    model_version = "unknown"
+    if meta_path is not None and meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            model_version = str(meta.get("model_version", "unknown"))
+            expected_cols = meta.get("feature_columns")
+            if expected_cols is not None and list(expected_cols) != list(ALL_FEATURE_COLS):
+                raise RuntimeError(
+                    f"Feature schema mismatch between {meta_path} and src.features.ALL_FEATURE_COLS"
+                )
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Corrupt model metadata JSON at {meta_path}: {exc}") from exc
+
+    try:
+        probs = model.predict_proba(_smoke_row())
+        score = float(probs[0, 1])
+    except Exception as exc:
+        raise RuntimeError(f"Model smoke inference failed: {exc}") from exc
+
+    if not math.isfinite(score) or not (0.0 <= score <= 1.0):
+        raise RuntimeError(f"Model smoke score out of [0, 1]: {score}")
+
+    logger.info("Loaded model '%s' (%d features) from %s", model_version, len(ALL_FEATURE_COLS), model_path)
+    return model, model_version
+
+
+def score_raw_message(
+    raw_fields: Mapping[str, Any],
+    model: Any,
+    model_version: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate, extract features, and score one stream message. Returns (scored, dlq_entry)."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    envelope_sid = str(raw_fields.get("session_id", ""))
+    raw_payload = raw_fields.get("payload")
+
+    if not isinstance(raw_payload, str) or not raw_payload.strip():
+        return None, {
+            "session_id": envelope_sid,
+            "error_type": "invalid_envelope",
+            "error_detail": "Missing or empty 'payload' field in stream message",
+            "raw_record": dict(raw_fields),
+            "quarantined_at": now_iso,
+        }
+
+    try:
+        raw_record = json.loads(raw_payload)
+    except json.JSONDecodeError as exc:
+        return None, {
+            "session_id": envelope_sid,
+            "error_type": "invalid_envelope",
+            "error_detail": f"Corrupt JSON envelope: {exc}",
+            "raw_record": raw_payload,
+            "quarantined_at": now_iso,
+        }
+
+    if not isinstance(raw_record, dict):
+        return None, {
+            "session_id": envelope_sid,
+            "error_type": "invalid_envelope",
+            "error_detail": "Decoded payload is not a JSON object",
+            "raw_record": raw_record,
+            "quarantined_at": now_iso,
+        }
+
+    sid = str(raw_record.get("session_id") or envelope_sid)
+    try:
+        features = extract_session_features(raw_record)
+    except FeatureValidationError as exc:
+        return None, {
+            "session_id": sid,
+            "error_type": exc.reason,
+            "error_detail": exc.detail,
+            "raw_record": raw_record,
+            "quarantined_at": now_iso,
+        }
+
+    try:
+        row_df = pd.DataFrame([features], columns=list(ALL_FEATURE_COLS))
+        risk_score = float(model.predict_proba(row_df)[0, 1])
+        if not math.isfinite(risk_score) or not (0.0 <= risk_score <= 1.0):
+            raise ValueError(f"Non-probability risk_score={risk_score}")
+    except Exception as exc:
+        return None, {
+            "session_id": sid,
+            "error_type": "inference_error",
+            "error_detail": str(exc),
+            "raw_record": raw_record,
+            "quarantined_at": now_iso,
+        }
+
+    scored = {
+        "session_id": str(raw_record["session_id"]),
+        "account_id": str(raw_record["account_id"]),
+        "event_ts": str(raw_record["event_ts"]),
+        "risk_score": round(risk_score, 6),
+        "model_version": model_version,
+        "scored_at": now_iso,
+    }
+    return scored, None
+
+
+def _ensure_consumer_group(client: Any, stream_key: str, group_name: str) -> None:
+    try:
+        client.xgroup_create(stream_key, group_name, id="0", mkstream=True)
+    except redis.exceptions.ResponseError as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+
+def run_consumer(cfg: Config | None = None, redis_client: Any = None) -> dict[str, int]:
+    """Consume sessions from Redis Stream, write scores, and quarantine malformed records."""
+    cfg = cfg or load_config()
+    model, model_version = load_and_validate_model(cfg.model_path, cfg.model_meta_path)
+
+    client = redis_client if redis_client is not None else connect_redis(cfg)
+    _ensure_consumer_group(client, cfg.stream_key, cfg.consumer_group)
+
+    stop_requested = False
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        logger.info("Received signal %s; shutting down after current batch...", signum)
+        stop_requested = True
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _handle_stop)
+        signal.signal(signal.SIGTERM, _handle_stop)
+
+    cfg.output_scored_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.output_dlq_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not cfg.output_scored_path.exists() or cfg.output_scored_path.stat().st_size == 0
+
+    scored_count = 0
+    dlq_count = 0
+    received_any = False
+    idle_polls = 0
+    t_start = time.monotonic()
+
+    with (
+        cfg.output_scored_path.open("a", encoding="utf-8", newline="") as csv_f,
+        cfg.output_dlq_path.open("a", encoding="utf-8") as dlq_f,
+    ):
+        writer = csv.DictWriter(csv_f, fieldnames=SCORED_FIELDNAMES)
+        if write_header:
+            writer.writeheader()
+            csv_f.flush()
+
+        while not stop_requested:
+            entries = client.xreadgroup(
+                groupname=cfg.consumer_group,
+                consumername=cfg.consumer_name,
+                streams={cfg.stream_key: ">"},
+                count=cfg.batch_size,
+                block=cfg.poll_block_ms,
+            )
+
+            if not entries:
+                if cfg.drain_and_exit:
+                    if not received_any:
+                        if time.monotonic() - t_start >= cfg.startup_timeout_s:
+                            logger.warning("No messages received within %.1fs startup timeout; exiting.", cfg.startup_timeout_s)
+                            break
+                        continue
+                    idle_polls += 1
+                    if idle_polls >= cfg.idle_exit_polls:
+                        break
+                continue
+
+            received_any = True
+            idle_polls = 0
+
+            for _stream_name, messages in entries:
+                for msg_id, raw_fields in messages:
+                    scored, dlq_entry = score_raw_message(raw_fields, model, model_version)
+                    if scored is not None:
+                        writer.writerow(scored)
+                        scored_count += 1
+                    elif dlq_entry is not None:
+                        dlq_count += 1
+                        logger.warning(
+                            "Quarantined session_id=%s reason=%s detail=%s",
+                            dlq_entry["session_id"],
+                            dlq_entry["error_type"],
+                            dlq_entry["error_detail"],
+                        )
+                        client.xadd(
+                            cfg.dlq_stream_key,
+                            {
+                                "session_id": dlq_entry["session_id"],
+                                "error_type": dlq_entry["error_type"],
+                                "payload": json.dumps(dlq_entry, ensure_ascii=False),
+                            },
+                            maxlen=cfg.stream_maxlen,
+                            approximate=True,
+                        )
+                        dlq_f.write(json.dumps(dlq_entry, ensure_ascii=False) + "\n")
+                    client.xack(cfg.stream_key, cfg.consumer_group, msg_id)
+
+            csv_f.flush()
+            dlq_f.flush()
+
+    elapsed = max(time.monotonic() - t_start, 1e-6)
+    total = scored_count + dlq_count
+    logger.info(
+        "Scorer finished: scored=%d dlq=%d total=%d elapsed=%.2fs throughput=%.1f msg/s",
+        scored_count,
+        dlq_count,
+        total,
+        elapsed,
+        total / elapsed,
+    )
+    return {"scored": scored_count, "dlq": dlq_count, "total": total}
+
+
+def main() -> None:
+    try:
+        run_consumer()
+    except Exception as exc:
+        logger.error("Scorer aborted: %s", exc)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
