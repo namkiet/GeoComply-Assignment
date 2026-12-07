@@ -303,6 +303,8 @@ def run_consumer(
     received_any = False
     idle_polls = 0
     t_start = time.monotonic()
+    last_msg_t = t_start
+    min_idle_s = (2.0 / cfg.replay_rate_rps) if cfg.replay_rate_rps > 0 else 0.0
 
     with (
         cfg.output_scored_path.open("a", encoding="utf-8", newline="") as csv_f,
@@ -328,16 +330,18 @@ def run_consumer(
                 if cfg.drain_and_exit:
                     if not received_any:
                         if time.monotonic() - t_start >= cfg.startup_timeout_s:
-                            logger.warning("No messages received within %.1fs startup timeout; exiting.", cfg.startup_timeout_s)
-                            break
+                            raise RuntimeError(
+                                f"No messages received within {cfg.startup_timeout_s:.1f}s startup timeout"
+                            )
                         continue
                     idle_polls += 1
-                    if idle_polls >= cfg.idle_exit_polls:
+                    if idle_polls >= cfg.idle_exit_polls and (time.monotonic() - last_msg_t) >= min_idle_s:
                         break
                 continue
 
             received_any = True
             idle_polls = 0
+            last_msg_t = time.monotonic()
             batch_t0 = time.perf_counter()
             batch_msgs = 0
             batch_ids: list[str] = []

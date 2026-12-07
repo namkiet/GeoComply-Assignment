@@ -28,6 +28,7 @@ services:
       MODEL_META_PATH: ${MODEL_META_PATH:-artifacts/model_meta.json}
       OUTPUT_SCORED_PATH: ${OUTPUT_SCORED_PATH:-output/scored_sessions.csv}
       OUTPUT_DLQ_PATH: ${OUTPUT_DLQ_PATH:-output/dead_letter.jsonl}
+      REPLAY_RATE_RPS: ${REPLAY_RATE_RPS:-0}
       DRAIN_AND_EXIT: ${DRAIN_AND_EXIT:-true}
       POLL_BLOCK_MS: ${POLL_BLOCK_MS:-1000}
       IDLE_EXIT_POLLS: ${IDLE_EXIT_POLLS:-3}
