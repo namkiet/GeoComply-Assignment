@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import socket
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -62,7 +63,7 @@ def load_config() -> Config:
         stream_key=os.getenv("STREAM_KEY", "sessions:raw"),
         dlq_stream_key=os.getenv("DLQ_STREAM_KEY", "sessions:dlq"),
         consumer_group=os.getenv("CONSUMER_GROUP", "scorer-group"),
-        consumer_name=os.getenv("CONSUMER_NAME", "scorer-1"),
+        consumer_name=os.getenv("CONSUMER_NAME") or socket.gethostname(),
         stream_maxlen=int(os.getenv("STREAM_MAXLEN", "10000")),
         replay_rate_rps=float(os.getenv("REPLAY_RATE_RPS", "0")),
         drain_and_exit=_get_bool("DRAIN_AND_EXIT", True),

@@ -16,11 +16,18 @@ services:
         condition: service_healthy
     environment:
       REDIS_HOST: redis
-      REDIS_PORT: 6379
-      MODEL_PATH: artifacts/model.joblib
-      MODEL_META_PATH: artifacts/model_meta.json
-      OUTPUT_SCORED_PATH: output/scored_sessions.csv
-      OUTPUT_DLQ_PATH: output/dead_letter.jsonl
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${REDIS_DB:-0}
+      STREAM_KEY: ${STREAM_KEY:-sessions:raw}
+      DLQ_STREAM_KEY: ${DLQ_STREAM_KEY:-sessions:dlq}
+      CONSUMER_GROUP: ${CONSUMER_GROUP:-scorer-group}
+      CONSUMER_NAME: ${CONSUMER_NAME:-}
+      STREAM_MAXLEN: ${STREAM_MAXLEN:-10000}
+      TRAIN_DATA_PATH: ${TRAIN_DATA_PATH:-data/sessions_train.csv}
+      MODEL_PATH: ${MODEL_PATH:-artifacts/model.joblib}
+      MODEL_META_PATH: ${MODEL_META_PATH:-artifacts/model_meta.json}
+      OUTPUT_SCORED_PATH: ${OUTPUT_SCORED_PATH:-output/scored_sessions.csv}
+      OUTPUT_DLQ_PATH: ${OUTPUT_DLQ_PATH:-output/dead_letter.jsonl}
       DRAIN_AND_EXIT: ${DRAIN_AND_EXIT:-true}
       POLL_BLOCK_MS: ${POLL_BLOCK_MS:-1000}
       IDLE_EXIT_POLLS: ${IDLE_EXIT_POLLS:-3}
@@ -40,8 +47,10 @@ services:
         condition: service_healthy
     environment:
       REDIS_HOST: redis
-      REDIS_PORT: 6379
-      STREAM_DATA_PATH: data/stream_sessions.csv
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${REDIS_DB:-0}
+      STREAM_KEY: ${STREAM_KEY:-sessions:raw}
+      STREAM_DATA_PATH: ${STREAM_DATA_PATH:-data/stream_sessions.csv}
       REPLAY_RATE_RPS: ${REPLAY_RATE_RPS:-0}
       STREAM_MAXLEN: ${STREAM_MAXLEN:-10000}
     volumes:
@@ -59,14 +68,20 @@ services:
       - "${UI_PORT:-8501}:8501"
     environment:
       REDIS_HOST: redis
-      REDIS_PORT: 6379
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_DB: ${REDIS_DB:-0}
+      STREAM_KEY: ${STREAM_KEY:-sessions:raw}
+      DLQ_STREAM_KEY: ${DLQ_STREAM_KEY:-sessions:dlq}
+      CONSUMER_GROUP: ${CONSUMER_GROUP:-scorer-group}
+      CONSUMER_NAME: ${CONSUMER_NAME:-}
+      STREAM_MAXLEN: ${STREAM_MAXLEN:-10000}
       UI_HOST: 0.0.0.0
-      UI_PORT: 8501
-      MODEL_PATH: artifacts/model.joblib
-      MODEL_META_PATH: artifacts/model_meta.json
-      OUTPUT_SCORED_PATH: output/scored_sessions.csv
-      OUTPUT_DLQ_PATH: output/dead_letter.jsonl
-      STREAM_DATA_PATH: data/stream_sessions.csv
+      UI_PORT: ${UI_PORT:-8501}
+      MODEL_PATH: ${MODEL_PATH:-artifacts/model.joblib}
+      MODEL_META_PATH: ${MODEL_META_PATH:-artifacts/model_meta.json}
+      OUTPUT_SCORED_PATH: ${OUTPUT_SCORED_PATH:-output/scored_sessions.csv}
+      OUTPUT_DLQ_PATH: ${OUTPUT_DLQ_PATH:-output/dead_letter.jsonl}
+      STREAM_DATA_PATH: ${STREAM_DATA_PATH:-data/stream_sessions.csv}
     volumes:
       - ./output:/app/output
       - ./artifacts:/app/artifacts:ro

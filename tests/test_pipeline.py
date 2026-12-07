@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+import socket
 from typing import Any
 
 import joblib
@@ -110,12 +111,17 @@ def test_load_config_reads_env_dynamically(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setenv("REDIS_PORT", "6380")
     monkeypatch.setenv("DRAIN_AND_EXIT", "false")
     monkeypatch.setenv("OUTPUT_SCORED_PATH", str(tmp_path / "out.csv"))
+    monkeypatch.setenv("CONSUMER_NAME", "")
 
     cfg = load_config()
     assert cfg.redis_host == "redis-custom"
     assert cfg.redis_port == 6380
     assert cfg.drain_and_exit is False
     assert cfg.output_scored_path == tmp_path / "out.csv"
+    assert cfg.consumer_name == socket.gethostname()
+
+    monkeypatch.setenv("CONSUMER_NAME", "scorer-custom")
+    assert load_config().consumer_name == "scorer-custom"
 
 
 def test_fail_fast_when_model_cannot_load(tmp_path: Path):
