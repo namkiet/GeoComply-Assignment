@@ -104,18 +104,16 @@ def _make_dlq_entry(
     }
 
 
-def score_raw_message(
+def _prepare_raw_message(
     raw_fields: Mapping[str, Any],
-    model: Any,
-    model_version: str,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Validate, extract features, and score one stream message. Returns (scored, dlq_entry)."""
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Parse stream envelope and extract features. Returns (raw_record, features, dlq_entry)."""
     envelope_sid = str(raw_fields.get("session_id", ""))
     raw_payload = raw_fields.get("payload")
 
     if not isinstance(raw_payload, str) or not raw_payload.strip():
-        return None, _make_dlq_entry(
+        return None, None, _make_dlq_entry(
             envelope_sid,
             "invalid_stream_envelope",
             "payload",
@@ -127,7 +125,7 @@ def score_raw_message(
     try:
         raw_record = json.loads(raw_payload)
     except json.JSONDecodeError as exc:
-        return None, _make_dlq_entry(
+        return None, None, _make_dlq_entry(
             envelope_sid,
             "invalid_stream_envelope",
             "payload",
@@ -137,7 +135,7 @@ def score_raw_message(
         )
 
     if not isinstance(raw_record, dict):
-        return None, _make_dlq_entry(
+        return None, None, _make_dlq_entry(
             envelope_sid,
             "invalid_stream_envelope",
             "payload",
@@ -150,7 +148,7 @@ def score_raw_message(
     try:
         features = extract_session_features(raw_record)
     except FeatureValidationError as exc:
-        return None, _make_dlq_entry(
+        return None, None, _make_dlq_entry(
             sid,
             exc.category,
             exc.field,
@@ -159,7 +157,7 @@ def score_raw_message(
             now_iso,
         )
     except Exception as exc:
-        return None, _make_dlq_entry(
+        return None, None, _make_dlq_entry(
             sid,
             "unexpected_feature_error",
             "record",
@@ -168,22 +166,18 @@ def score_raw_message(
             now_iso,
         )
 
-    try:
-        row_df = pd.DataFrame([features], columns=list(ALL_FEATURE_COLS))
-        risk_score = float(model.predict_proba(row_df)[0, 1])
-        if not math.isfinite(risk_score) or not (0.0 <= risk_score <= 1.0):
-            raise ValueError(f"Non-probability risk_score={risk_score}")
-    except Exception as exc:
-        return None, _make_dlq_entry(
-            sid,
-            "inference_error",
-            "model",
-            str(exc),
-            raw_record,
-            now_iso,
-        )
+    return raw_record, features, None
 
-    scored = {
+
+def _build_scored_record(
+    raw_record: Mapping[str, Any],
+    risk_score: float,
+    model_version: str,
+    now_iso: str,
+) -> dict[str, Any]:
+    if not math.isfinite(risk_score) or not (0.0 <= risk_score <= 1.0):
+        raise ValueError(f"Non-probability risk_score={risk_score}")
+    return {
         "session_id": str(raw_record["session_id"]),
         "account_id": str(raw_record["account_id"]),
         "event_ts": str(raw_record["event_ts"]),
@@ -191,7 +185,61 @@ def score_raw_message(
         "model_version": model_version,
         "scored_at": now_iso,
     }
-    return scored, None
+
+
+def _score_batch_rows(
+    prepared: list[tuple[dict[str, Any], dict[str, Any], str]],
+    model: Any,
+    model_version: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Score prepared (raw_record, features, now_iso) tuples in one batch with per-row fallback."""
+    if not prepared:
+        return [], []
+    try:
+        batch_df = pd.DataFrame([item[1] for item in prepared], columns=list(ALL_FEATURE_COLS))
+        probs = model.predict_proba(batch_df)[:, 1]
+        scored_rows = [
+            _build_scored_record(raw_rec, float(prob), model_version, now_iso)
+            for (raw_rec, _feats, now_iso), prob in zip(prepared, probs)
+        ]
+        return scored_rows, []
+    except Exception:
+        scored_rows: list[dict[str, Any]] = []
+        dlq_rows: list[dict[str, Any]] = []
+        for raw_rec, feats, now_iso in prepared:
+            try:
+                row_df = pd.DataFrame([feats], columns=list(ALL_FEATURE_COLS))
+                risk_score = float(model.predict_proba(row_df)[0, 1])
+                scored_rows.append(_build_scored_record(raw_rec, risk_score, model_version, now_iso))
+            except Exception as exc:
+                dlq_rows.append(
+                    _make_dlq_entry(
+                        str(raw_rec.get("session_id", "")),
+                        "inference_error",
+                        "model",
+                        str(exc),
+                        raw_rec,
+                        now_iso,
+                    )
+                )
+        return scored_rows, dlq_rows
+
+
+def score_raw_message(
+    raw_fields: Mapping[str, Any],
+    model: Any,
+    model_version: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate, extract features, and score one stream message. Returns (scored, dlq_entry)."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    raw_record, features, dlq_entry = _prepare_raw_message(raw_fields, now_iso)
+    if dlq_entry is not None or raw_record is None or features is None:
+        return None, dlq_entry
+
+    scored_rows, dlq_rows = _score_batch_rows([(raw_record, features, now_iso)], model, model_version)
+    if scored_rows:
+        return scored_rows[0], None
+    return None, dlq_rows[0]
 
 
 def _ensure_consumer_group(client: Any, stream_key: str, group_name: str) -> None:
@@ -270,36 +318,46 @@ def run_consumer(
             batch_t0 = time.perf_counter()
             batch_msgs = 0
             batch_ids: list[str] = []
+            prepared_valid: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+            batch_dlq: list[dict[str, Any]] = []
 
             for _stream_name, messages in entries:
                 for msg_id, raw_fields in messages:
                     batch_msgs += 1
-                    scored, dlq_entry = score_raw_message(raw_fields, model, model_version)
-                    if scored is not None:
-                        writer.writerow(scored)
-                        scored_count += 1
-                    elif dlq_entry is not None:
-                        dlq_count += 1
-                        logger.warning(
-                            "Quarantined session_id=%s category=%s field=%s detail=%s",
-                            dlq_entry["session_id"],
-                            dlq_entry["error_category"],
-                            dlq_entry["field"],
-                            dlq_entry["error_detail"],
-                        )
-                        client.xadd(
-                            cfg.dlq_stream_key,
-                            {
-                                "session_id": dlq_entry["session_id"],
-                                "error_category": dlq_entry["error_category"],
-                                "field": dlq_entry["field"],
-                                "payload": json.dumps(dlq_entry, ensure_ascii=False),
-                            },
-                            maxlen=cfg.stream_maxlen,
-                            approximate=True,
-                        )
-                        dlq_f.write(json.dumps(dlq_entry, ensure_ascii=False) + "\n")
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    raw_record, features, dlq_entry = _prepare_raw_message(raw_fields, now_iso)
+                    if dlq_entry is not None:
+                        batch_dlq.append(dlq_entry)
+                    elif raw_record is not None and features is not None:
+                        prepared_valid.append((raw_record, features, now_iso))
                     batch_ids.append(msg_id)
+
+            scored_rows, infer_dlq = _score_batch_rows(prepared_valid, model, model_version)
+            for scored in scored_rows:
+                writer.writerow(scored)
+                scored_count += 1
+
+            for dlq_entry in (*batch_dlq, *infer_dlq):
+                dlq_count += 1
+                logger.warning(
+                    "Quarantined session_id=%s category=%s field=%s detail=%s",
+                    dlq_entry["session_id"],
+                    dlq_entry["error_category"],
+                    dlq_entry["field"],
+                    dlq_entry["error_detail"],
+                )
+                client.xadd(
+                    cfg.dlq_stream_key,
+                    {
+                        "session_id": dlq_entry["session_id"],
+                        "error_category": dlq_entry["error_category"],
+                        "field": dlq_entry["field"],
+                        "payload": json.dumps(dlq_entry, ensure_ascii=False),
+                    },
+                    maxlen=cfg.stream_maxlen,
+                    approximate=True,
+                )
+                dlq_f.write(json.dumps(dlq_entry, ensure_ascii=False) + "\n")
 
             csv_f.flush()
             dlq_f.flush()
