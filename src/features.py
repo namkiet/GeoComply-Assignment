@@ -136,13 +136,15 @@ class FeatureValidationError(ValueError):
 def _is_missing(value: Any) -> bool:
     if value is None:
         return True
+    if isinstance(value, (list, tuple, dict, set)):
+        return False
     if isinstance(value, float) and math.isnan(value):
         return True
     if isinstance(value, str) and value.strip().lower() in {"", "nan", "null", "none"}:
         return True
     try:
         return bool(pd.isna(value))
-    except TypeError:
+    except (TypeError, ValueError):
         return False
 
 

@@ -95,6 +95,8 @@ def test_sensor_payload_stats_and_invalid_cases():
 
     with pytest.raises(FeatureValidationError, match="out_of_range_value"):
         parse_sensor_payload('{"accel":{"mean":0.1,"var":-0.5,"n":5}}')
+    with pytest.raises(FeatureValidationError, match="invalid_numeric_format"):
+        parse_sensor_payload('{"accel":{"mean":[1,2],"var":0.5,"n":5}}')
 
 
 def test_granted_permissions_and_unseen_token():

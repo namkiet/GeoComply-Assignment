@@ -158,6 +158,15 @@ def score_raw_message(
             raw_record,
             now_iso,
         )
+    except Exception as exc:
+        return None, _make_dlq_entry(
+            sid,
+            "unexpected_feature_error",
+            "record",
+            str(exc),
+            raw_record,
+            now_iso,
+        )
 
     try:
         row_df = pd.DataFrame([features], columns=list(ALL_FEATURE_COLS))
