@@ -12,7 +12,7 @@ Real-time session risk scoring pipeline that detects suspicious user sessions fr
 
 ### Prerequisites
 - **Docker** (24+) & **Docker Compose** (v2.17+, for `docker compose wait`) — the container uses `python:3.11-slim` (Python **3.11**) and **Redis 7 (`redis:7-alpine`)**, so no local Python setup is required.
-- **`make`** (pre-installed on Linux/macOS; on Windows use WSL or Git Bash, or run the manual `docker compose` commands below).
+- **`make`** (pre-installed on Linux/macOS; on Windows, run `make` inside **WSL** or **Git Bash** where `MSYSTEM` is set — avoid running `make` from PowerShell/CMD when `sh.exe` from Git for Windows is on `PATH`, since `Makefile`'s non-MSYS Windows cleanup uses `cmd.exe` syntax — or run the manual `docker compose` commands below).
 - *(Optional, for local development without Docker)* Python **3.11** with `pip install -r requirements.txt`.
 
 ### Exact commands (fresh checkout to running pipeline)
