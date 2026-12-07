@@ -1,8 +1,9 @@
 services:
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--port", "${REDIS_PORT:-6379}"]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-p", "${REDIS_PORT:-6379}", "ping"]
       interval: 2s
       timeout: 2s
       retries: 15

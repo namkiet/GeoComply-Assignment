@@ -22,7 +22,7 @@ run:
 	docker compose --profile ui down -v --remove-orphans
 	docker compose up -d --build redis scorer
 	docker compose run --rm producer
-	docker compose wait scorer
+	docker compose wait scorer || (docker compose logs scorer && exit 1)
 	docker compose logs scorer
 
 inspect:
