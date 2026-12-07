@@ -1,16 +1,22 @@
 .PHONY: run inspect test train down clean help
 
+ifeq ($(OS),Windows_NT)
+RM_OUTPUT = if exist output\scored_sessions.csv del /q output\scored_sessions.csv & if exist output\dead_letter.jsonl del /q output\dead_letter.jsonl
+else
+RM_OUTPUT = rm -f output/scored_sessions.csv output/dead_letter.jsonl
+endif
+
 help:
-	@echo "Targets:"
-	@echo "  make run      - Build images, start Redis + scorer, replay stream, and wait for completion"
-	@echo "  make inspect  - Summarize scored sessions and DLQ entries in output/"
-	@echo "  make test     - Run pytest suite inside the pinned Python 3.11 container"
-	@echo "  make train    - Retrain model on data/sessions_train.csv and update artifacts/"
-	@echo "  make down     - Stop containers and remove Redis volume"
-	@echo "  make clean    - Tear down containers and remove generated files in output/"
+	@echo Targets:
+	@echo   make run      - Build images, start Redis + scorer, replay stream, and wait for completion
+	@echo   make inspect  - Summarize scored sessions and DLQ entries in output/
+	@echo   make test     - Run pytest suite inside the pinned Python 3.11 container
+	@echo   make train    - Retrain model on data/sessions_train.csv and update artifacts/
+	@echo   make down     - Stop containers and remove Redis volume
+	@echo   make clean    - Tear down containers and remove generated files in output/
 
 run:
-	rm -f output/scored_sessions.csv output/dead_letter.jsonl
+	$(RM_OUTPUT)
 	docker compose down -v --remove-orphans
 	docker compose up -d --build redis scorer
 	docker compose run --rm producer
@@ -32,4 +38,4 @@ down:
 	docker compose down -v --remove-orphans
 
 clean: down
-	rm -f output/scored_sessions.csv output/dead_letter.jsonl
+	$(RM_OUTPUT)
