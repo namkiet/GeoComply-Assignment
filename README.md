@@ -1,6 +1,12 @@
 # Session Risk Scoring Pipeline
 
-> **Status:** Work in progress — structure and documentation outline.
+Real-time session risk scoring pipeline that detects suspicious user sessions from raw device and network telemetry. The project covers three parts:
+
+1. **Feature engineering & model training:** Transforming raw session fields (`sensor_payload`, `granted_permissions`, `event_ts`, `client_ua`) into structured signals and training a binary classifier to output a session risk score in `[0, 1]`.
+2. **Resilient streaming inference:** Replaying incoming sessions as a continuous stream, scoring each valid session in real time, and isolating malformed records without interrupting the pipeline.
+3. **Reproducible packaging:** Providing a self-contained, runnable setup with the pre-trained model artifact so the pipeline can be executed from a fresh checkout.
+
+> **Status:** Work in progress — documentation outline.
 
 ---
 
