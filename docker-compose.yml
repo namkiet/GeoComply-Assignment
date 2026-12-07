@@ -1,0 +1,45 @@
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  scorer:
+    build: .
+    command: ["python", "-m", "src.pipeline.consumer"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      MODEL_PATH: artifacts/model.joblib
+      MODEL_META_PATH: artifacts/model_meta.json
+      OUTPUT_SCORED_PATH: output/scored_sessions.csv
+      OUTPUT_DLQ_PATH: output/dead_letter.jsonl
+      DRAIN_AND_EXIT: ${DRAIN_AND_EXIT:-true}
+      POLL_BLOCK_MS: ${POLL_BLOCK_MS:-1000}
+      IDLE_EXIT_POLLS: ${IDLE_EXIT_POLLS:-3}
+      STARTUP_TIMEOUT_S: ${STARTUP_TIMEOUT_S:-60}
+      BATCH_SIZE: ${BATCH_SIZE:-64}
+    volumes:
+      - ./output:/app/output
+      - ./artifacts:/app/artifacts:ro
+
+  producer:
+    build: .
+    command: ["python", "-m", "src.pipeline.producer"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      STREAM_DATA_PATH: data/stream_sessions.csv
+      REPLAY_RATE_RPS: ${REPLAY_RATE_RPS:-0}
+      STREAM_MAXLEN: ${STREAM_MAXLEN:-10000}
+    volumes:
+      - ./data:/app/data:ro
