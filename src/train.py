@@ -153,7 +153,11 @@ def train_and_export(cfg: Config | None = None) -> dict[str, Any]:
     """Run Group-CV evaluation, fit final baseline model, and save artifacts."""
     cfg = cfg or load_config()
     logger.info("Loading training data from %s", cfg.train_data_path)
-    df = pd.read_csv(cfg.train_data_path)
+    df = pd.read_csv(
+        cfg.train_data_path,
+        keep_default_na=False,
+        na_values=["", "nan", "NaN", "null", "NULL", "none", "None"],
+    )
 
     X = transform_dataframe(df)
     y = df["label"].to_numpy(dtype=int)

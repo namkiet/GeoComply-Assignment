@@ -160,6 +160,16 @@ def test_numeric_boundaries_and_optional_nulls():
     with pytest.raises(FeatureValidationError, match="out_of_range_value"):
         extract_session_features(bad_ram)
 
+    bad_bool = _valid_record()
+    bad_bool["handshake_ms"] = True
+    with pytest.raises(FeatureValidationError, match="invalid_numeric_format"):
+        extract_session_features(bad_bool)
+
+    bad_na_opt = _valid_record()
+    bad_na_opt["battery_level"] = "N/A"
+    with pytest.raises(FeatureValidationError, match="invalid_numeric_format"):
+        extract_session_features(bad_na_opt)
+
 
 def test_train_serve_feature_parity():
     r1 = _valid_record()

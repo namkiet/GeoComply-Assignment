@@ -163,6 +163,10 @@ def _parse_float(value: Any, field: str, allow_missing: bool) -> float:
         if allow_missing:
             return float("nan")
         raise FeatureValidationError("missing_required_field", field, f"Required numeric '{field}' is missing")
+    if isinstance(value, bool):
+        raise FeatureValidationError(
+            "invalid_numeric_format", field, f"Boolean '{field}'={value!r} is not numeric"
+        )
     try:
         num = float(value)
     except (TypeError, ValueError) as exc:
