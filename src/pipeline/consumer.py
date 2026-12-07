@@ -269,6 +269,7 @@ def run_consumer(
             idle_polls = 0
             batch_t0 = time.perf_counter()
             batch_msgs = 0
+            batch_ids: list[str] = []
 
             for _stream_name, messages in entries:
                 for msg_id, raw_fields in messages:
@@ -298,10 +299,12 @@ def run_consumer(
                             approximate=True,
                         )
                         dlq_f.write(json.dumps(dlq_entry, ensure_ascii=False) + "\n")
-                    client.xack(cfg.stream_key, cfg.consumer_group, msg_id)
+                    batch_ids.append(msg_id)
 
             csv_f.flush()
             dlq_f.flush()
+            if batch_ids:
+                client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
             if on_batch is not None and batch_msgs > 0:
                 elapsed_now = max(time.monotonic() - t_start, 1e-6)
                 batch_ms = (time.perf_counter() - batch_t0) * 1000.0
