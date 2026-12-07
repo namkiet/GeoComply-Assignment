@@ -1,9 +1,10 @@
 .PHONY: run inspect test train ui down clean help
 
-ifeq ($(OS),Windows_NT)
-RM_OUTPUT = if exist output\scored_sessions.csv del /q output\scored_sessions.csv & if exist output\dead_letter.jsonl del /q output\dead_letter.jsonl
-else
 RM_OUTPUT = rm -f output/scored_sessions.csv output/dead_letter.jsonl
+ifeq ($(OS),Windows_NT)
+ifndef MSYSTEM
+RM_OUTPUT = if exist output\scored_sessions.csv del /q output\scored_sessions.csv & if exist output\dead_letter.jsonl del /q output\dead_letter.jsonl
+endif
 endif
 
 help:
