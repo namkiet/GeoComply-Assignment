@@ -11,7 +11,7 @@ Real-time session risk scoring pipeline that detects suspicious user sessions fr
 ## How to run it
 
 ### Prerequisites
-- **Docker** (24+) & **Docker Compose** (v2.17+, for `docker compose wait`) — the container pins **Python 3.11.18** and **Redis 7 (`redis:7-alpine`)**, so no local Python setup is required.
+- **Docker** (24+) & **Docker Compose** (v2.17+, for `docker compose wait`) — the container uses `python:3.11-slim` (Python **3.11**) and **Redis 7 (`redis:7-alpine`)**, so no local Python setup is required.
 - **`make`** (pre-installed on Linux/macOS; on Windows use WSL or Git Bash, or run the manual `docker compose` commands below).
 - *(Optional, for local development without Docker)* Python **3.11** with `pip install -r requirements.txt`.
 
@@ -42,7 +42,8 @@ make down
 - **Start Docker daemon first:** On macOS/Windows, ensure Docker Desktop is running (`docker info` succeeds) before running `make run`.
 - **Running without `make`:** Replace `make run` with:
   ```bash
-  docker compose down -v --remove-orphans
+  rm -f output/scored_sessions.csv output/dead_letter.jsonl
+  docker compose --profile ui down -v --remove-orphans
   docker compose up -d --build redis scorer
   docker compose run --rm producer
   docker compose wait scorer
@@ -52,7 +53,7 @@ make down
   ```bash
   docker compose run --rm --no-deps scorer python -m pytest -v
   docker compose run --rm --no-deps scorer python -m src.pipeline.inspect_output
-  docker compose down -v --remove-orphans
+  docker compose --profile ui down -v --remove-orphans
   ```
 
 ### What you should expect to see
@@ -168,7 +169,7 @@ Measured in `artifacts/model_meta.json`:
 ### Failure behavior
 - **Malformed record** (missing required fields, malformed timestamps, invalid/truncated JSON payloads, non-numeric values, out-of-range ratios/counts, or corrupt stream envelopes): Caught generically per-message by `score_raw_message()` via schema-driven `FeatureValidationError(category, field, detail)`. The worker logs a warning, writes the raw payload + `error_category` + `field` + `error_detail` to both Redis `sessions:dlq` and `output/dead_letter.jsonl`, `XACK`s the message so it never blocks the consumer group, and continues immediately.
 - **Model fails to load** (missing file, corrupt pickle/joblib, schema mismatch): **Fail-fast at startup** — `consumer.py` logs an error and exits with status `1` *before* creating the consumer group or calling `XREADGROUP`, leaving messages safely buffered in Redis.
-- **Consumer falls behind:** Redis buffers unread entries in `sessions:raw` up to `STREAM_MAXLEN` (bounding memory). Because consumption uses a consumer group (`scorer-group`), additional workers can be scaled horizontally (`docker compose up --scale scorer=3` with distinct `CONSUMER_NAME`s) to share load; if a worker crashes mid-batch, unacknowledged messages remain in Redis's Pending Entries List (PEL) for recovery.
+- **Consumer falls behind:** Redis buffers unread entries in `sessions:raw` up to `STREAM_MAXLEN` (bounding memory). Because consumption uses a consumer group (`scorer-group`) and `CONSUMER_NAME` defaults to each container's hostname when unset, workers can scale horizontally (`docker compose up --scale scorer=3`) to share load in Redis; if a worker crashes mid-batch, unacknowledged messages remain in Redis's Pending Entries List (PEL) for recovery. *(Note: local `output/*.csv` append assumes a single writer in local runs — production replaces local files with a shared database or downstream topic.)*
 
 ### Production readiness
 - **Model registry & zero-downtime reloads:** Load versioned artifacts from MLflow/S3 with canary/shadow scoring instead of committing binaries in Git.
