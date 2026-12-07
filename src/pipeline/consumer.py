@@ -272,6 +272,32 @@ def _ensure_consumer_group(client: Any, stream_key: str, group_name: str) -> Non
             raise
 
 
+def _trim_acked_stream(
+    client: Any,
+    stream_key: str,
+    group_name: str,
+    last_acked_id: str,
+    maxlen: int,
+) -> None:
+    """Trim already-ACKed entries only when backlog exceeds maxlen, never dropping unread records."""
+    if maxlen <= 0 or not hasattr(client, "xlen"):
+        return
+    cur_len = int(client.xlen(stream_key))
+    if cur_len <= maxlen:
+        return
+    excess = cur_len - maxlen
+    safe_max = last_acked_id
+    if hasattr(client, "xpending"):
+        pending_info = client.xpending(stream_key, group_name)
+        min_pending = pending_info.get("min") if isinstance(pending_info, dict) else None
+        if min_pending:
+            safe_max = f"({min_pending}"
+    if hasattr(client, "xrange") and hasattr(client, "xdel"):
+        old = client.xrange(stream_key, min="-", max=safe_max, count=excess)
+        if old:
+            client.xdel(stream_key, *(mid for mid, _ in old))
+
+
 def run_consumer(
     cfg: Config | None = None,
     redis_client: Any = None,
@@ -383,6 +409,9 @@ def run_consumer(
 
             if all_dlq:
                 try:
+                    dlq_kwargs: dict[str, Any] = {}
+                    if cfg.stream_maxlen > 0:
+                        dlq_kwargs = {"maxlen": cfg.stream_maxlen, "approximate": True}
                     for dlq_entry in all_dlq:
                         client.xadd(
                             cfg.dlq_stream_key,
@@ -392,8 +421,7 @@ def run_consumer(
                                 "field": dlq_entry["field"],
                                 "payload": json.dumps(dlq_entry, ensure_ascii=False),
                             },
-                            maxlen=cfg.stream_maxlen,
-                            approximate=True,
+                            **dlq_kwargs,
                         )
                 except redis.RedisError as exc:
                     logger.warning("Redis DLQ publish error (%s); reconnecting...", exc)
@@ -429,11 +457,13 @@ def run_consumer(
             if batch_ids:
                 try:
                     client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
+                    _trim_acked_stream(client, cfg.stream_key, cfg.consumer_group, batch_ids[-1], cfg.stream_maxlen)
                 except redis.RedisError as exc:
                     logger.warning("Redis XACK error (%s); reconnecting...", exc)
                     client = connect_redis(cfg)
                     _ensure_consumer_group(client, cfg.stream_key, cfg.consumer_group)
                     client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
+                    _trim_acked_stream(client, cfg.stream_key, cfg.consumer_group, batch_ids[-1], cfg.stream_maxlen)
                     stream_cursor = "0"
             if on_batch is not None and batch_msgs > 0:
                 elapsed_now = max(time.monotonic() - t_start, 1e-6)

@@ -90,6 +90,55 @@ class _FakeRedis:
                 self.pending[(s_name, g_name, _c)] = [(mid, f) for mid, f in pel if mid not in id_set]
         return len(ids)
 
+    @staticmethod
+    def _id_tuple(msg_id: str) -> tuple[int, int]:
+        parts = msg_id.split("-", 1)
+        return int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+
+    def xpending(self, name: str, groupname: str) -> dict[str, Any]:
+        all_pel = [
+            entry
+            for (s_name, g_name, _c), pel in self.pending.items()
+            if s_name == name and g_name == groupname
+            for entry in pel
+        ]
+        if not all_pel:
+            return {"pending": 0, "min": None, "max": None, "consumers": []}
+        ordered = sorted((mid for mid, _ in all_pel), key=self._id_tuple)
+        return {"pending": len(ordered), "min": ordered[0], "max": ordered[-1], "consumers": []}
+
+    def xrange(
+        self,
+        name: str,
+        min: str = "-",
+        max: str = "+",
+        count: int | None = None,
+    ) -> list[tuple[str, dict[str, str]]]:
+        items = self.streams.get(name, [])
+        exclusive_max = max.startswith("(")
+        max_bound = max[1:] if exclusive_max else max
+        res: list[tuple[str, dict[str, str]]] = []
+        for mid, fields in items:
+            if min != "-" and self._id_tuple(mid) < self._id_tuple(min):
+                continue
+            if max != "+":
+                cmp = self._id_tuple(mid)
+                lim = self._id_tuple(max_bound)
+                if cmp >= lim if exclusive_max else cmp > lim:
+                    continue
+            res.append((mid, fields))
+            if count is not None and len(res) >= count:
+                break
+        return res
+
+    def xdel(self, name: str, *ids: str) -> int:
+        id_set = set(ids)
+        items = self.streams.get(name, [])
+        kept = [(mid, fields) for mid, fields in items if mid not in id_set]
+        deleted = len(items) - len(kept)
+        self.streams[name] = kept
+        return deleted
+
 
 def _make_cfg(tmp_path: Path, stream_csv: Path, model_path: Path, meta_path: Path) -> Config:
     return Config(
