@@ -26,6 +26,7 @@ class _FakeRedis:
     def __init__(self) -> None:
         self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
         self.groups: dict[tuple[str, str], int] = {}
+        self.pending: dict[tuple[str, str, str], list[tuple[str, dict[str, str]]]] = {}
         self.acked: dict[tuple[str, str], list[str]] = {}
         self._seq = 0
         self.read_calls = 0
@@ -65,19 +66,28 @@ class _FakeRedis:
         self.read_calls += 1
         out = []
         for stream_name, cursor in streams.items():
-            assert cursor == ">"
             key = (stream_name, groupname)
+            pel_key = (stream_name, groupname, consumername)
+            if cursor == "0":
+                out.append((stream_name, list(self.pending.get(pel_key, [])[:count])))
+                continue
+            assert cursor == ">"
             idx = self.groups[key]
             items = self.streams.get(stream_name, [])
             if idx < len(items):
                 batch = items[idx : idx + count]
                 self.groups[key] = idx + len(batch)
+                self.pending.setdefault(pel_key, []).extend(batch)
                 out.append((stream_name, batch))
         return out
 
     def xack(self, name: str, groupname: str, *ids: str) -> int:
         bucket = self.acked.setdefault((name, groupname), [])
         bucket.extend(ids)
+        id_set = set(ids)
+        for (s_name, g_name, _c), pel in list(self.pending.items()):
+            if s_name == name and g_name == groupname:
+                self.pending[(s_name, g_name, _c)] = [(mid, f) for mid, f in pel if mid not in id_set]
         return len(ids)
 
 

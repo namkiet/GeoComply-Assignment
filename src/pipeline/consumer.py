@@ -302,6 +302,7 @@ def run_consumer(
     dlq_count = 0
     received_any = False
     idle_polls = 0
+    stream_cursor = "0"
     t_start = time.monotonic()
     last_msg_t = t_start
     min_idle_s = (2.0 / cfg.replay_rate_rps) if cfg.replay_rate_rps > 0 else 0.0
@@ -318,15 +319,33 @@ def run_consumer(
                 csv_f.flush()
 
         while not stop_requested:
-            entries = client.xreadgroup(
-                groupname=cfg.consumer_group,
-                consumername=cfg.consumer_name,
-                streams={cfg.stream_key: ">"},
-                count=cfg.batch_size,
-                block=cfg.poll_block_ms,
-            )
+            try:
+                if stream_cursor == "0":
+                    entries = client.xreadgroup(
+                        groupname=cfg.consumer_group,
+                        consumername=cfg.consumer_name,
+                        streams={cfg.stream_key: "0"},
+                        count=cfg.batch_size,
+                    )
+                    if not entries or not any(msgs for _s, msgs in entries):
+                        stream_cursor = ">"
+                        continue
+                else:
+                    entries = client.xreadgroup(
+                        groupname=cfg.consumer_group,
+                        consumername=cfg.consumer_name,
+                        streams={cfg.stream_key: ">"},
+                        count=cfg.batch_size,
+                        block=cfg.poll_block_ms,
+                    )
+            except redis.RedisError as exc:
+                logger.warning("Redis read error (%s); reconnecting...", exc)
+                client = connect_redis(cfg)
+                _ensure_consumer_group(client, cfg.stream_key, cfg.consumer_group)
+                stream_cursor = "0"
+                continue
 
-            if not entries:
+            if not entries or not any(msgs for _s, msgs in entries):
                 if cfg.drain_and_exit:
                     if not received_any:
                         if time.monotonic() - t_start >= cfg.startup_timeout_s:
@@ -362,6 +381,27 @@ def run_consumer(
             scored_rows, infer_dlq = _score_batch_rows(prepared_valid, model, model_version)
             all_dlq = [*batch_dlq, *infer_dlq]
 
+            if all_dlq:
+                try:
+                    for dlq_entry in all_dlq:
+                        client.xadd(
+                            cfg.dlq_stream_key,
+                            {
+                                "session_id": dlq_entry["session_id"],
+                                "error_category": dlq_entry["error_category"],
+                                "field": dlq_entry["field"],
+                                "payload": json.dumps(dlq_entry, ensure_ascii=False),
+                            },
+                            maxlen=cfg.stream_maxlen,
+                            approximate=True,
+                        )
+                except redis.RedisError as exc:
+                    logger.warning("Redis DLQ publish error (%s); reconnecting...", exc)
+                    client = connect_redis(cfg)
+                    _ensure_consumer_group(client, cfg.stream_key, cfg.consumer_group)
+                    stream_cursor = "0"
+                    continue
+
             if scored_rows:
                 with _locked_file(csv_f):
                     csv_f.seek(0, os.SEEK_END)
@@ -380,17 +420,6 @@ def run_consumer(
                         dlq_entry["field"],
                         dlq_entry["error_detail"],
                     )
-                    client.xadd(
-                        cfg.dlq_stream_key,
-                        {
-                            "session_id": dlq_entry["session_id"],
-                            "error_category": dlq_entry["error_category"],
-                            "field": dlq_entry["field"],
-                            "payload": json.dumps(dlq_entry, ensure_ascii=False),
-                        },
-                        maxlen=cfg.stream_maxlen,
-                        approximate=True,
-                    )
                 with _locked_file(dlq_f):
                     dlq_f.seek(0, os.SEEK_END)
                     for dlq_entry in all_dlq:
@@ -398,7 +427,14 @@ def run_consumer(
                     dlq_f.flush()
                 dlq_count += len(all_dlq)
             if batch_ids:
-                client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
+                try:
+                    client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
+                except redis.RedisError as exc:
+                    logger.warning("Redis XACK error (%s); reconnecting...", exc)
+                    client = connect_redis(cfg)
+                    _ensure_consumer_group(client, cfg.stream_key, cfg.consumer_group)
+                    client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
+                    stream_cursor = "0"
             if on_batch is not None and batch_msgs > 0:
                 elapsed_now = max(time.monotonic() - t_start, 1e-6)
                 batch_ms = (time.perf_counter() - batch_t0) * 1000.0
