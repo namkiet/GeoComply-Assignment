@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import signal
 import sys
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
+
+try:
+    import fcntl
+except ImportError:  # Windows local test runs
+    fcntl = None  # type: ignore[assignment]
 
 import joblib
 import pandas as pd
@@ -37,6 +44,21 @@ SCORED_FIELDNAMES = [
     "model_version",
     "scored_at",
 ]
+
+_FILE_WRITE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _locked_file(fh: Any) -> Iterator[None]:
+    """Serialize output file header checks and batch appends across threads and processes."""
+    with _FILE_WRITE_LOCK:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _smoke_row() -> pd.DataFrame:
@@ -275,7 +297,6 @@ def run_consumer(
 
     cfg.output_scored_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.output_dlq_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not cfg.output_scored_path.exists() or cfg.output_scored_path.stat().st_size == 0
 
     scored_count = 0
     dlq_count = 0
@@ -288,9 +309,11 @@ def run_consumer(
         cfg.output_dlq_path.open("a", encoding="utf-8") as dlq_f,
     ):
         writer = csv.DictWriter(csv_f, fieldnames=SCORED_FIELDNAMES)
-        if write_header:
-            writer.writeheader()
-            csv_f.flush()
+        with _locked_file(csv_f):
+            csv_f.seek(0, os.SEEK_END)
+            if csv_f.tell() == 0:
+                writer.writeheader()
+                csv_f.flush()
 
         while not stop_requested:
             entries = client.xreadgroup(
@@ -333,34 +356,43 @@ def run_consumer(
                     batch_ids.append(msg_id)
 
             scored_rows, infer_dlq = _score_batch_rows(prepared_valid, model, model_version)
-            for scored in scored_rows:
-                writer.writerow(scored)
-                scored_count += 1
+            all_dlq = [*batch_dlq, *infer_dlq]
 
-            for dlq_entry in (*batch_dlq, *infer_dlq):
-                dlq_count += 1
-                logger.warning(
-                    "Quarantined session_id=%s category=%s field=%s detail=%s",
-                    dlq_entry["session_id"],
-                    dlq_entry["error_category"],
-                    dlq_entry["field"],
-                    dlq_entry["error_detail"],
-                )
-                client.xadd(
-                    cfg.dlq_stream_key,
-                    {
-                        "session_id": dlq_entry["session_id"],
-                        "error_category": dlq_entry["error_category"],
-                        "field": dlq_entry["field"],
-                        "payload": json.dumps(dlq_entry, ensure_ascii=False),
-                    },
-                    maxlen=cfg.stream_maxlen,
-                    approximate=True,
-                )
-                dlq_f.write(json.dumps(dlq_entry, ensure_ascii=False) + "\n")
+            if scored_rows:
+                with _locked_file(csv_f):
+                    csv_f.seek(0, os.SEEK_END)
+                    if csv_f.tell() == 0:
+                        writer.writeheader()
+                    writer.writerows(scored_rows)
+                    csv_f.flush()
+                scored_count += len(scored_rows)
 
-            csv_f.flush()
-            dlq_f.flush()
+            if all_dlq:
+                for dlq_entry in all_dlq:
+                    logger.warning(
+                        "Quarantined session_id=%s category=%s field=%s detail=%s",
+                        dlq_entry["session_id"],
+                        dlq_entry["error_category"],
+                        dlq_entry["field"],
+                        dlq_entry["error_detail"],
+                    )
+                    client.xadd(
+                        cfg.dlq_stream_key,
+                        {
+                            "session_id": dlq_entry["session_id"],
+                            "error_category": dlq_entry["error_category"],
+                            "field": dlq_entry["field"],
+                            "payload": json.dumps(dlq_entry, ensure_ascii=False),
+                        },
+                        maxlen=cfg.stream_maxlen,
+                        approximate=True,
+                    )
+                with _locked_file(dlq_f):
+                    dlq_f.seek(0, os.SEEK_END)
+                    for dlq_entry in all_dlq:
+                        dlq_f.write(json.dumps(dlq_entry, ensure_ascii=False) + "\n")
+                    dlq_f.flush()
+                dlq_count += len(all_dlq)
             if batch_ids:
                 client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
             if on_batch is not None and batch_msgs > 0:
