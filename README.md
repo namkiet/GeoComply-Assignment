@@ -134,27 +134,14 @@ Measured in `artifacts/model_meta.json`:
 
 ### Architecture
 
-```text
-  data/stream_sessions.csv
-            │
-            ▼ (replays in event_ts order, configurable REPLAY_RATE_RPS)
-   ┌─────────────────┐            XADD                     ┌────────────────────────┐
-   │    producer     │ ───────────────────────────────► │  Redis Stream          │
-   │  (producer.py)  │                                  │  "sessions:raw"        │
-   └─────────────────┘                                  └───────────┬────────────┘
-                                                                    │ XREADGROUP
-                                                                    │ ("scorer-group")
-                                                                    ▼
-   ┌────────────────────────┐    validate + parse       ┌────────────────────────┐
-   │  artifacts/model.joblib│ ────────────────────────► │    scorer worker       │
-   │  (validated on boot)   │                           │    (consumer.py)       │
-   └────────────────────────┘                           └─────┬────────────┬─────┘
-                                                    valid     │            │ malformed
-                                                              ▼            ▼
-                                                  output/scored_       Redis "sessions:dlq"
-                                                  sessions.csv         + output/dead_letter.jsonl
-                                                  + XACK (+ post-ACK   + XACK
-                                                    STREAM_MAXLEN trim)
+```mermaid
+flowchart TD
+    CSV["data/stream_sessions.csv"] -->|"replays in event_ts order (REPLAY_RATE_RPS)"| PROD["producer (producer.py)"]
+    PROD -->|"XADD"| RAW["Redis Stream: sessions:raw"]
+    RAW -->|"XREADGROUP (scorer-group)"| SCORER["scorer worker (consumer.py)"]
+    MODEL["artifacts/model.joblib (validated on boot)"] -->|"validate + score"| SCORER
+    SCORER -->|"valid: write + XACK + post-ACK trim"| OUT["output/scored_sessions.csv"]
+    SCORER -->|"malformed: quarantine + XACK"| DLQ["Redis sessions:dlq + output/dead_letter.jsonl"]
 ```
 
 ### Design choice, trade-offs, and 100x scale
