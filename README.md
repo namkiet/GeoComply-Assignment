@@ -14,8 +14,8 @@ Real-time session risk scoring pipeline that turns raw device/network telemetry 
 ### Fresh checkout to running pipeline
 
 ```bash
-git clone <PUBLIC_REPO_URL>
-cd <REPO_DIR>
+git clone https://github.com/namkiet/GeoComply-Assignment.git
+cd GeoComply-Assignment
 cp .env.example .env   # optional; defaults work out of the box
 make run               # build image, start Redis + scorer, replay stream, wait & log
 make inspect           # summarize scored sessions, top-10 riskiest, and DLQ breakdown
