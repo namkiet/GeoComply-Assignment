@@ -42,7 +42,6 @@ services:
 
   producer:
     image: session-risk-pipeline:latest
-    build: .
     command: ["python", "-m", "src.pipeline.producer"]
     depends_on:
       redis:
@@ -60,7 +59,6 @@ services:
 
   dashboard:
     image: session-risk-pipeline:latest
-    build: .
     profiles: ["ui"]
     command: ["python", "-m", "src.dashboard"]
     depends_on:
