@@ -108,6 +108,21 @@ def load_and_validate_model(model_path: Path, meta_path: Path | None = None) -> 
     return model, model_version
 
 
+def _parse_ingested_at(raw_ts: Any) -> datetime | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    idx = min(int(round(q * (len(sorted_vals) - 1))), len(sorted_vals) - 1)
+    return sorted_vals[idx]
+
+
 def _make_dlq_entry(
     session_id: str,
     category: str,
@@ -330,6 +345,9 @@ def run_consumer(
     idle_polls = 0
     stream_cursor = "0"
     t_start = time.monotonic()
+    active_start: float | None = None
+    active_end: float | None = None
+    e2e_latencies_ms: list[float] = []
     last_msg_t = t_start
     min_idle_s = (2.0 / cfg.replay_rate_rps) if cfg.replay_rate_rps > 0 else 0.0
 
@@ -387,15 +405,21 @@ def run_consumer(
             received_any = True
             idle_polls = 0
             last_msg_t = time.monotonic()
+            if active_start is None:
+                active_start = last_msg_t
             batch_t0 = time.perf_counter()
             batch_msgs = 0
             batch_ids: list[str] = []
+            batch_ingested: list[datetime] = []
             prepared_valid: list[tuple[dict[str, Any], dict[str, Any], str]] = []
             batch_dlq: list[dict[str, Any]] = []
 
             for _stream_name, messages in entries:
                 for msg_id, raw_fields in messages:
                     batch_msgs += 1
+                    ingested_dt = _parse_ingested_at(raw_fields.get("ingested_at"))
+                    if ingested_dt is not None:
+                        batch_ingested.append(ingested_dt)
                     now_iso = datetime.now(timezone.utc).isoformat()
                     raw_record, features, dlq_entry = _prepare_raw_message(raw_fields, now_iso)
                     if dlq_entry is not None:
@@ -412,8 +436,10 @@ def run_consumer(
                     dlq_kwargs: dict[str, Any] = {}
                     if cfg.stream_maxlen > 0:
                         dlq_kwargs = {"maxlen": cfg.stream_maxlen, "approximate": True}
+                    pipe = client.pipeline(transaction=False) if hasattr(client, "pipeline") else None
+                    target_client = pipe if pipe is not None else client
                     for dlq_entry in all_dlq:
-                        client.xadd(
+                        target_client.xadd(
                             cfg.dlq_stream_key,
                             {
                                 "session_id": dlq_entry["session_id"],
@@ -423,6 +449,8 @@ def run_consumer(
                             },
                             **dlq_kwargs,
                         )
+                    if pipe is not None:
+                        pipe.execute()
                 except redis.RedisError as exc:
                     logger.warning("Redis DLQ publish error (%s); reconnecting...", exc)
                     client = connect_redis(cfg)
@@ -465,8 +493,13 @@ def run_consumer(
                     client.xack(cfg.stream_key, cfg.consumer_group, *batch_ids)
                     _trim_acked_stream(client, cfg.stream_key, cfg.consumer_group, batch_ids[-1], cfg.stream_maxlen)
                     stream_cursor = "0"
+            if batch_ingested:
+                done_dt = datetime.now(timezone.utc)
+                e2e_latencies_ms.extend(max((done_dt - ts).total_seconds() * 1000.0, 0.0) for ts in batch_ingested)
+            active_end = time.monotonic()
+
             if on_batch is not None and batch_msgs > 0:
-                elapsed_now = max(time.monotonic() - t_start, 1e-6)
+                elapsed_now = max(active_end - (active_start or t_start), 1e-6)
                 batch_ms = (time.perf_counter() - batch_t0) * 1000.0
                 on_batch({
                     "scored": scored_count,
@@ -479,14 +512,26 @@ def run_consumer(
                 })
 
     elapsed = max(time.monotonic() - t_start, 1e-6)
+    active_elapsed = max((active_end - active_start) if (active_start is not None and active_end is not None) else 0.0, 1e-6)
     total = scored_count + dlq_count
+    e2e_summary = ""
+    if e2e_latencies_ms:
+        ordered_lat = sorted(e2e_latencies_ms)
+        e2e_summary = (
+            f" e2e_ms(p50={_percentile(ordered_lat, 0.50):.1f},"
+            f" p95={_percentile(ordered_lat, 0.95):.1f},"
+            f" p99={_percentile(ordered_lat, 0.99):.1f})"
+        )
     logger.info(
-        "Scorer finished: scored=%d dlq=%d total=%d elapsed=%.2fs throughput=%.1f msg/s",
+        "Scorer finished: scored=%d dlq=%d total=%d elapsed=%.2fs active_elapsed=%.2fs throughput=%.1f msg/s active_throughput=%.1f msg/s%s",
         scored_count,
         dlq_count,
         total,
         elapsed,
+        active_elapsed,
         total / elapsed,
+        total / active_elapsed,
+        e2e_summary,
     )
     return {"scored": scored_count, "dlq": dlq_count, "total": total}
 

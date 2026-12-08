@@ -527,3 +527,41 @@ def test_pel_recovery_reconnect_and_concurrent_workers_with_inspect(
     inspect_outputs(base_cfg)
     out_text = capsys.readouterr().out
     assert "Total rows : 20" in out_text
+
+
+def test_consumer_logs_active_throughput_e2e_latency_and_pipelines_dlq(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    fake = _FakeRedis()
+    pipe_execs = 0
+
+    class _FakePipeline:
+        def __init__(self, target: _FakeRedis) -> None:
+            self._target = target
+            self._ops: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        def xadd(self, *args: Any, **kwargs: Any) -> "_FakePipeline":
+            self._ops.append((args, kwargs))
+            return self
+
+        def execute(self) -> list[str]:
+            nonlocal pipe_execs
+            pipe_execs += 1
+            return [self._target.xadd(*args, **kwargs) for args, kwargs in self._ops]
+
+    fake.pipeline = lambda transaction=False: _FakePipeline(fake)  # type: ignore[attr-defined]
+    fake.xadd("sessions:raw", {"session_id": "bad_1", "payload": "{bad", "ingested_at": "2026-09-01T00:00:00Z"})
+
+    cfg = _make_cfg(
+        tmp_path,
+        Path("data/stream_sessions.csv"),
+        Path("artifacts/model.joblib"),
+        Path("artifacts/model_meta.json"),
+    )
+    with caplog.at_level("INFO", logger="scorer"):
+        res = run_consumer(cfg, redis_client=fake)
+
+    assert res == {"scored": 0, "dlq": 1, "total": 1}
+    assert pipe_execs == 1
+    assert any("active_throughput=" in rec.message and "e2e_ms(p50=" in rec.message for rec in caplog.records)
