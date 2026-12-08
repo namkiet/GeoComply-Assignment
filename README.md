@@ -44,7 +44,8 @@ make down
   ```bash
   rm -f output/scored_sessions.csv output/dead_letter.jsonl
   docker compose --profile ui down -v --remove-orphans
-  docker compose up -d --build redis scorer
+  docker compose build scorer
+  docker compose up -d redis scorer
   docker compose run --rm producer
   docker compose wait scorer
   docker compose logs scorer
@@ -69,8 +70,9 @@ make down
    ```text
    WARNING [scorer] Quarantined session_id=h_001175 category=missing_required_field field=event_ts ...
    ...
-   INFO [scorer] Scorer finished: scored=4422 dlq=8 total=4430 elapsed=~22s throughput=~200 msg/s
+   INFO [scorer] Scorer finished: scored=4422 dlq=8 total=4430 elapsed=~4.0s active_elapsed=~0.9s throughput=~1120 msg/s active_throughput=~4990 msg/s e2e_ms(p50=~490, p95=~554, p99=~560)
    ```
+   *(Measured Docker container load during full-speed replay: `scorer` ~0.69s CPU / ~103–120 MiB RAM; `producer` ~0.78s CPU / ~24 MB peak RAM; `redis` ~0.40s CPU, ~5.97 MB `used_memory` peak, ~2,900 ops/s.)*
 4. Two inspectable output files are written under `output/`:
    - `output/scored_sessions.csv`: **4,422** rows (`session_id`, `account_id`, `event_ts`, `risk_score`, `model_version`, `scored_at`), with ~214 sessions (`4.84%`) scoring `>= 0.5`.
    - `output/dead_letter.jsonl`: **8** quarantined malformed records grouped by `error_category` (`invalid_numeric_format`: 4, `missing_required_field`: 2, `invalid_json_payload`: 2).
@@ -81,6 +83,7 @@ make down
 |---|---|
 | `make run` | Clean previous `output/`, build image, start Redis + scorer, replay stream, wait & print logs |
 | `make inspect` | Print scored distribution, top-10 riskiest sessions, and DLQ breakdown |
+| `make smoke` | Run `make run` and assert `scored=4422` unique, `dlq=8`, and `XPENDING=0` against real Redis |
 | `make test` | Run `pytest` inside the pinned Python 3.11 container |
 | `make train` | Retrain `artifacts/model.joblib` & `artifacts/model_meta.json` (not required to run) |
 | `make ui` | *(Optional)* Start Redis + live web dashboard at `http://localhost:8501` (with stream replay, system load & grouped DLQ) |
@@ -135,7 +138,7 @@ Measured in `artifacts/model_meta.json`:
   data/stream_sessions.csv
             │
             ▼ (replays in event_ts order, configurable REPLAY_RATE_RPS)
-   ┌─────────────────┐       XADD (MAXLEN ~10000)       ┌────────────────────────┐
+   ┌─────────────────┐            XADD                     ┌────────────────────────┐
    │    producer     │ ───────────────────────────────► │  Redis Stream          │
    │  (producer.py)  │                                  │  "sessions:raw"        │
    └─────────────────┘                                  └───────────┬────────────┘
@@ -150,7 +153,8 @@ Measured in `artifacts/model_meta.json`:
                                                               ▼            ▼
                                                   output/scored_       Redis "sessions:dlq"
                                                   sessions.csv         + output/dead_letter.jsonl
-                                                  + XACK               + XACK
+                                                  + XACK (+ post-ACK   + XACK
+                                                    STREAM_MAXLEN trim)
 ```
 
 ### Design choice, trade-offs, and 100x scale
