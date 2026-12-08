@@ -74,7 +74,7 @@ make down
    ```
    *(Measured Docker container load during full-speed replay: `scorer` ~0.69s CPU / ~103–120 MiB RAM; `producer` ~0.78s CPU / ~24 MB peak RAM; `redis` ~0.40s CPU, ~5.97 MB `used_memory` peak, ~2,900 ops/s.)*
 4. Two inspectable output files are written under `output/`:
-   - `output/scored_sessions.csv`: **4,422** rows (`session_id`, `account_id`, `event_ts`, `risk_score`, `model_version`, `scored_at`), with ~214 sessions (`4.84%`) scoring `>= 0.5`.
+   - `output/scored_sessions.csv`: **4,422** rows (`session_id`, `account_id`, `event_ts`, `risk_score`, `model_version`, `scored_at`), with 214 sessions (`4.84%`) scoring `>= 0.5`.
    - `output/dead_letter.jsonl`: **8** quarantined malformed records grouped by `error_category` (`invalid_numeric_format`: 4, `missing_required_field`: 2, `invalid_json_payload`: 2).
 
 ### Makefile targets & environment variables
@@ -90,7 +90,7 @@ make down
 | `make down` | Stop containers and remove Redis volumes |
 | `make clean` | Run `make down` and delete generated files in `output/` |
 
-All paths, broker settings, and worker tuning live in `src/config.py` with defaults documented in `.env.example` (e.g., `REPLAY_RATE_RPS=0`, `DRAIN_AND_EXIT=true`, `STREAM_MAXLEN=10000`).
+All paths, broker settings, and worker tuning live in `src/config.py` with defaults documented in `.env.example` (e.g., `REPLAY_RATE_RPS=0`, `DRAIN_AND_EXIT=true`, `STREAM_MAXLEN=10000`). On every push/PR, `.github/workflows/ci.yml` verifies a clean `ubuntu-latest` run via `make test`, `make smoke` (real Redis, asserting `XPENDING=0`, `4422` scored, `8` DLQ), `make inspect`, and an idempotent second `make run`.
 
 ---
 
@@ -171,9 +171,9 @@ Measured in `artifacts/model_meta.json`:
 - On startup, `consumer.py` calls `load_and_validate_model()`, which verifies file readability, `predict_proba` interface, `feature_columns` alignment with `src/features.py`, and a 1-row smoke inference before subscribing to Redis.
 
 ### Failure behavior
-- **Malformed record** (missing required fields, malformed timestamps, invalid/truncated JSON payloads, non-numeric values, out-of-range ratios/counts, or corrupt stream envelopes): Caught generically per-message by `score_raw_message()` via schema-driven `FeatureValidationError(category, field, detail)`. The worker logs a warning, writes the raw payload + `error_category` + `field` + `error_detail` to both Redis `sessions:dlq` and `output/dead_letter.jsonl`, `XACK`s the message so it never blocks the consumer group, and continues immediately.
+- **Malformed record** (missing required fields, malformed timestamps, invalid/truncated JSON payloads, non-numeric values, out-of-range ratios/counts, or corrupt stream envelopes): Caught generically per-message by `score_raw_message()` via schema-driven `FeatureValidationError(category, field, detail)`. Valid rows are scored in micro-batches (`BATCH_SIZE=64`) with automatic per-row fallback so a single inference failure never poisons the rest of the batch. The worker logs a warning, writes the raw payload + `error_category` + `field` + `error_detail` to both Redis `sessions:dlq` and `output/dead_letter.jsonl`, `XACK`s the message so it never blocks the consumer group, and continues immediately.
 - **Model fails to load** (missing file, corrupt pickle/joblib, schema mismatch): **Fail-fast at startup** — `consumer.py` logs an error and exits with status `1` *before* creating the consumer group or calling `XREADGROUP`, leaving messages safely buffered in Redis.
-- **Consumer falls behind:** Redis buffers unread entries in `sessions:raw` up to `STREAM_MAXLEN` (bounding memory). Because consumption uses a consumer group (`scorer-group`) and `CONSUMER_NAME` defaults to each container's hostname when unset, workers can scale horizontally (`docker compose up --scale scorer=3`) to share load in Redis; if a worker crashes mid-batch, unacknowledged messages remain in Redis's Pending Entries List (PEL) for recovery. *(Note: local `output/*.csv` append assumes a single writer in local runs — production replaces local files with a shared database or downstream topic.)*
+- **Consumer falls behind:** Redis buffers unread entries in `sessions:raw`, and post-ACK trimming checks `XPENDING` (`min_pending`) before deleting entries above `STREAM_MAXLEN` so unread or pending records are never dropped. Because consumption uses a consumer group (`scorer-group`) and `CONSUMER_NAME` defaults to each container's hostname when unset, workers can scale horizontally (`docker compose up --scale scorer=3`, with `fcntl.flock` guarding local CSV/JSONL appends); on startup or after a `RedisError` reconnect, workers drain their PEL (`"0"`) before reading new messages (`">"`), and throttled replays wait at least `2.0 / REPLAY_RATE_RPS` seconds before draining out. *(Note: local `output/*.csv` append assumes a single writer in local runs — production replaces local files with a shared database or downstream topic.)*
 
 ### Production readiness
 - **Model registry & zero-downtime reloads:** Load versioned artifacts from MLflow/S3 with canary/shadow scoring instead of committing binaries in Git.
