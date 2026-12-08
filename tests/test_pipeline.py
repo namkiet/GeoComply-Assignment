@@ -565,3 +565,32 @@ def test_consumer_logs_active_throughput_e2e_latency_and_pipelines_dlq(
     assert res == {"scored": 0, "dlq": 1, "total": 1}
     assert pipe_execs == 1
     assert any("active_throughput=" in rec.message and "e2e_ms(p50=" in rec.message for rec in caplog.records)
+
+
+def test_dashboard_csv_summary_caches_unchanged_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    csv_path = tmp_path / "scored.csv"
+    pd.DataFrame([{
+        "session_id": "s1",
+        "account_id": "a1",
+        "event_ts": "2026-09-01T00:00:00Z",
+        "risk_score": 0.9,
+        "model_version": "logreg-v1",
+        "scored_at": "2026-09-01T00:00:01Z",
+    }]).to_csv(csv_path, index=False)
+
+    cfg = _make_cfg(tmp_path, Path("data/stream_sessions.csv"), Path("artifacts/model.joblib"), Path("artifacts/model_meta.json"))
+    cfg = replace(cfg, output_scored_path=csv_path)
+
+    reads = 0
+    orig_read_csv = pd.read_csv
+
+    def _counting_read_csv(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        nonlocal reads
+        reads += 1
+        return orig_read_csv(*args, **kwargs)
+
+    monkeypatch.setattr("src.ui_data.pd.read_csv", _counting_read_csv)
+    first = build_dashboard_payload(cfg, redis_client=_FakeRedis())
+    second = build_dashboard_payload(cfg, redis_client=_FakeRedis())
+    assert first["scored"]["total"] == 1 and second["scored"]["total"] == 1
+    assert reads == 1

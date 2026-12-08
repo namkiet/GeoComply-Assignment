@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -131,13 +132,13 @@ def collect_system_metrics(cfg: Config, redis_client: Any = None) -> dict[str, A
     }
 
 
-def build_dashboard_payload(cfg: Config, redis_client: Any = None) -> dict[str, Any]:
-    """Aggregate scored outputs, grouped DLQ records, model metadata, and live system load."""
-    model_meta: dict[str, Any] = {}
-    if cfg.model_meta_path.exists():
-        model_meta = json.loads(cfg.model_meta_path.read_text(encoding="utf-8"))
+_SCORED_CACHE_LOCK = threading.Lock()
+_SCORED_CACHE: tuple[tuple[str, int, int], dict[str, Any]] | None = None
 
-    scored_summary: dict[str, Any] = {
+
+def _summarize_scored_csv(path: Path) -> dict[str, Any]:
+    global _SCORED_CACHE
+    empty: dict[str, Any] = {
         "exists": False,
         "total": 0,
         "flagged_count": 0,
@@ -147,63 +148,85 @@ def build_dashboard_payload(cfg: Config, redis_client: Any = None) -> dict[str, 
         "top_accounts": [],
         "top_sessions": [],
     }
-    if cfg.output_scored_path.exists() and cfg.output_scored_path.stat().st_size > 0:
-        df = pd.read_csv(cfg.output_scored_path)
-        scored_summary["exists"] = True
-        scored_summary["total"] = int(len(df))
-        if len(df) > 0:
-            scores = df["risk_score"].astype(float)
-            flagged_mask = scores >= 0.5
-            scored_summary["flagged_count"] = int(flagged_mask.sum())
-            scored_summary["flagged_rate"] = round(float(flagged_mask.mean()), 4)
-            scored_summary["quantiles"] = {
-                "min": round(float(scores.min()), 4),
-                "median": round(float(scores.median()), 4),
-                "p90": round(float(scores.quantile(0.90)), 4),
-                "p95": round(float(scores.quantile(0.95)), 4),
-                "max": round(float(scores.max()), 4),
-            }
+    if not path.exists():
+        return empty
+    stat = path.stat()
+    if stat.st_size <= 0:
+        return empty
 
-            counts, edges = np.histogram(scores.to_numpy(), bins=np.linspace(0.0, 1.0, 11))
-            scored_summary["histogram"] = [
-                {"label": f"{edges[i]:.1f}-{edges[i + 1]:.1f}", "count": int(counts[i])}
-                for i in range(len(counts))
-            ]
+    cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _SCORED_CACHE_LOCK:
+        if _SCORED_CACHE is not None and _SCORED_CACHE[0] == cache_key:
+            return _SCORED_CACHE[1]
 
-            acct_df = (
-                df.assign(flagged=flagged_mask.astype(int))
-                .groupby("account_id", as_index=False)
-                .agg(
-                    sessions=("session_id", "count"),
-                    mean_score=("risk_score", "mean"),
-                    max_score=("risk_score", "max"),
-                    flagged=("flagged", "sum"),
-                )
-                .sort_values("mean_score", ascending=False)
-                .head(10)
+    df = pd.read_csv(path)
+    summary: dict[str, Any] = {**empty, "exists": True, "total": int(len(df))}
+    if len(df) > 0:
+        scores = df["risk_score"].astype(float)
+        flagged_mask = scores >= 0.5
+        summary["flagged_count"] = int(flagged_mask.sum())
+        summary["flagged_rate"] = round(float(flagged_mask.mean()), 4)
+        summary["quantiles"] = {
+            "min": round(float(scores.min()), 4),
+            "median": round(float(scores.median()), 4),
+            "p90": round(float(scores.quantile(0.90)), 4),
+            "p95": round(float(scores.quantile(0.95)), 4),
+            "max": round(float(scores.max()), 4),
+        }
+
+        counts, edges = np.histogram(scores.to_numpy(), bins=np.linspace(0.0, 1.0, 11))
+        summary["histogram"] = [
+            {"label": f"{edges[i]:.1f}-{edges[i + 1]:.1f}", "count": int(counts[i])}
+            for i in range(len(counts))
+        ]
+
+        acct_df = (
+            df.assign(flagged=flagged_mask.astype(int))
+            .groupby("account_id", as_index=False)
+            .agg(
+                sessions=("session_id", "count"),
+                mean_score=("risk_score", "mean"),
+                max_score=("risk_score", "max"),
+                flagged=("flagged", "sum"),
             )
-            scored_summary["top_accounts"] = [
-                {
-                    "account_id": str(r["account_id"]),
-                    "sessions": int(r["sessions"]),
-                    "mean_score": round(float(r["mean_score"]), 4),
-                    "max_score": round(float(r["max_score"]), 4),
-                    "flagged": int(r["flagged"]),
-                }
-                for _, r in acct_df.iterrows()
-            ]
+            .sort_values("mean_score", ascending=False)
+            .head(10)
+        )
+        summary["top_accounts"] = [
+            {
+                "account_id": str(r["account_id"]),
+                "sessions": int(r["sessions"]),
+                "mean_score": round(float(r["mean_score"]), 4),
+                "max_score": round(float(r["max_score"]), 4),
+                "flagged": int(r["flagged"]),
+            }
+            for _, r in acct_df.iterrows()
+        ]
 
-            top_sess = df.sort_values("risk_score", ascending=False).head(50)
-            scored_summary["top_sessions"] = [
-                {
-                    "session_id": str(r["session_id"]),
-                    "account_id": str(r["account_id"]),
-                    "event_ts": str(r["event_ts"]),
-                    "risk_score": round(float(r["risk_score"]), 6),
-                    "model_version": str(r.get("model_version", "")),
-                }
-                for _, r in top_sess.iterrows()
-            ]
+        top_sess = df.sort_values("risk_score", ascending=False).head(50)
+        summary["top_sessions"] = [
+            {
+                "session_id": str(r["session_id"]),
+                "account_id": str(r["account_id"]),
+                "event_ts": str(r["event_ts"]),
+                "risk_score": round(float(r["risk_score"]), 6),
+                "model_version": str(r.get("model_version", "")),
+            }
+            for _, r in top_sess.iterrows()
+        ]
+
+    with _SCORED_CACHE_LOCK:
+        _SCORED_CACHE = (cache_key, summary)
+    return summary
+
+
+def build_dashboard_payload(cfg: Config, redis_client: Any = None) -> dict[str, Any]:
+    """Aggregate scored outputs, grouped DLQ records, model metadata, and live system load."""
+    model_meta: dict[str, Any] = {}
+    if cfg.model_meta_path.exists():
+        model_meta = json.loads(cfg.model_meta_path.read_text(encoding="utf-8"))
+
+    scored_summary = _summarize_scored_csv(cfg.output_scored_path)
 
     dlq_entries: list[dict[str, Any]] = []
     if cfg.output_dlq_path.exists() and cfg.output_dlq_path.stat().st_size > 0:
