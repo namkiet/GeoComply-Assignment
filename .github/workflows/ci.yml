@@ -16,8 +16,11 @@ jobs:
       - name: Run full pipeline smoke check against real Redis
         run: make smoke
 
-      - name: Inspect generated outputs
+      - name: Inspect generated outputs and PSI drift
         run: make inspect
+
+      - name: Run chaos verification (bad-model fail-fast and mid-flight SIGKILL recovery)
+        run: make chaos
 
       - name: Verify idempotent second run
         run: make run

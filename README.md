@@ -43,24 +43,25 @@ docker compose --profile ui down -v --remove-orphans
 
 ### What you should expect to see
 1. **`scorer` startup:** `Loaded model 'logreg-v1' (52 features) from /app/artifacts/model.joblib`
-2. **`producer` replay:** `Replay complete: published 4430 sessions to 'sessions:raw' in ~0.7s`
+2. **`producer` replay:** `Replay complete: published 4430 sessions to 'sessions:raw' in ~0.7s` *(elapsed/latency numbers vary by hardware; row counts are deterministic)*
 3. **`scorer` finish:** logs 8 DLQ warnings (`missing_required_field`: 2, `invalid_json_payload`: 2, `invalid_numeric_format`: 4) and exits `0`:
    ```text
    INFO [scorer] Scorer finished: scored=4422 dlq=8 total=4430 elapsed=~4.0s active_elapsed=~0.9s throughput=~1120 msg/s active_throughput=~4990 msg/s e2e_ms(p50=~490, p95=~554, p99=~560)
    ```
    *(Container peak load: `scorer` ~0.69s CPU / ~103–120 MiB RAM; `producer` ~0.78s CPU / ~24 MB RAM; `redis` ~0.40s CPU / ~5.97 MB RAM / ~2,900 ops/s.)*
-4. **Outputs:** `output/scored_sessions.csv` (**4,422** rows; **214** / `4.84%` with `risk_score >= 0.5`) and `output/dead_letter.jsonl` (**8** quarantined rows).
+4. **Outputs:** `output/scored_sessions.csv` (**4,422** rows; **214** / `4.84%` with `risk_score >= 0.5`, each with per-session `top_reasons`) and `output/dead_letter.jsonl` (**8** quarantined rows). `make inspect` also prints train-vs-stream PSI feature drift across the 8 top model drivers.
 
 ### Makefile targets & config
 | Target | Action |
 |---|---|
-| `make run` / `make inspect` | Replay `stream_sessions.csv`, wait for drain, and inspect output summary |
+| `make run` / `make inspect` | Replay `stream_sessions.csv`, wait for drain, and inspect scores, DLQ, and PSI drift |
 | `make smoke` | Run pipeline against real Redis and assert `scored=4422`, `dlq=8`, `XPENDING=0` |
+| `make chaos` | Verify bad-model fail-fast and mid-flight `SIGKILL` crash recovery against real Redis |
 | `make test` / `make train` | Run `pytest` or retrain `artifacts/` (pre-trained artifact already committed) |
 | `make ui` | *(Optional)* Launch live web dashboard at `http://localhost:8501` |
 | `make down` / `make clean` | Stop stack, remove volumes, and clean `output/` |
 
-All settings live in `src/config.py` with defaults in `.env.example`. `.github/workflows/ci.yml` verifies `make test`, `make smoke`, `make inspect`, and an idempotent second `make run` on a clean `ubuntu-latest` runner.
+All settings live in `src/config.py` with defaults in `.env.example`. `.github/workflows/ci.yml` verifies `make test`, `make smoke`, `make inspect`, `make chaos`, and an idempotent second `make run` on a clean `ubuntu-latest` runner.
 
 ---
 
@@ -81,7 +82,7 @@ All settings live in `src/config.py` with defaults in `.env.example`. `.github/w
 - **Why `StratifiedGroupKFold(account_id)`:** `sessions_train.csv` has 15,368 rows across 140 accounts (4.20% positive), where **6 persistent accounts generate 90.25% (583/646) of positives**, while `stream_sessions.csv` has **40 completely unseen accounts**. Grouping by account prevents account-ID memorization.
 - **Model & metrics (`artifacts/model_meta.json`):** Scaled `LogisticRegression` (`artifacts/model.joblib`, 10.2 KB; top drivers: `sensor_consistency -1.60`, `handshake_ms +1.23`, `sp_var_mean -1.19`, `retry_count +1.13`), scored primarily by **PR-AUC** (4.2% prevalence) plus **ROC-AUC** and **Brier score** (calibration).
 - **CV results:** 5-fold Group-CV achieves **PR-AUC `0.9118 ± 0.0352`** (OOF `0.9166`), **ROC-AUC `0.9857 ± 0.0080`**, **Brier `0.0092 ± 0.0034`**. Ungrouped `StratifiedKFold` inflates PR-AUC (`0.9226 ± 0.0099`, `0.9235` with leakage cols) and understates variance by **3.5×**.
-- **Unseen stream check:** Flags **4.84%** (`214 / 4,422` at `>= 0.5`), matching training prevalence and isolating high-risk accounts (`acct_0017` mean `0.931`, `acct_0050` mean `0.722`).
+- **Unseen stream check:** Flags **4.84%** (`214 / 4,422` at `>= 0.5`), matching training prevalence and isolating high-risk accounts (`acct_0017` mean `0.931`, `acct_0050` mean `0.722`). Train-vs-stream PSI across the 8 top numeric drivers stays `< 0.08` (max `0.0792` on `sensor_consistency`, all `OK`), confirming no major covariate shift.
 
 ### What I am least confident about
 1. **Small effective positive cluster (`N = 6` persistent accounts):** Generalization to new fraud campaigns depends on how closely new bad actors resemble those 6 profiles.
@@ -106,9 +107,9 @@ flowchart TD
 
 ### Design trade-offs, artifact delivery & failure handling
 - **Why Redis Streams + Docker Compose:** Decoupled append-only stream, consumer groups (`XACK`), `DLQ` stream, and horizontal scaling in a ~35 MB broker (<2s boot, zero JVM overhead). Trades away Kafka's multi-DC disk durability, stateful windowing, and database sinks.
-- **Model delivery:** Committed `artifacts/model.joblib` + `artifacts/model_meta.json` are mounted into `scorer`. `load_and_validate_model()` checks file integrity, `predict_proba`, `feature_columns` parity, and a 1-row smoke inference **before** joining the consumer group (exits `1` on failure so Redis retains all messages).
+- **Model delivery & explainability:** Committed `artifacts/model.joblib` + `artifacts/model_meta.json` are mounted into `scorer`. `load_and_validate_model()` checks file integrity, `predict_proba`, `feature_columns` parity, and a 1-row smoke inference **before** joining the consumer group (exits `1` on failure so Redis retains all messages). Each scored row also emits `top_reasons` — the top-3 positive linear log-odds feature contributions (`x_transformed * coef`) for analyst triage.
 - **Malformed records:** Caught per message via `FeatureValidationError` (and corrupt-envelope checks). Valid rows run in micro-batches (`BATCH_SIZE=64`) with **per-row fallback** so one inference failure never drops a batch; bad records go to `sessions:dlq` + `output/dead_letter.jsonl` and are `XACK`ed immediately.
-- **Lag, recovery & scaling:** Post-ACK trimming checks `XPENDING` (`min_pending`) before trimming above `STREAM_MAXLEN` so unread/pending entries are never lost. Workers default `CONSUMER_NAME` to container hostname (`--scale scorer=3`, `fcntl.flock` on local writes), drain their PEL (`"0"`) on boot/reconnect before reading `">"`, and wait `>= 2.0 / REPLAY_RATE_RPS` before draining out on throttled replays.
+- **Lag, recovery & scaling:** Post-ACK trimming checks `XPENDING` (`min_pending`) before trimming above `STREAM_MAXLEN` so unread/pending entries are never lost. Workers default `CONSUMER_NAME` to container hostname (`--scale scorer=3`, `fcntl.flock` on local writes), drain their PEL (`"0"`) idempotently on boot/reconnect before reading `">"` (deduplicating already-flushed `session_id`s), and wait `>= 2.0 / REPLAY_RATE_RPS` before draining out on throttled replays. `make chaos` verifies both bad-model fail-fast and mid-flight `SIGKILL` recovery (`scored=4422`, `unique=4422`, `dlq=8`, `XPENDING=0`) against real Redis.
 
 ### Production readiness & future work
 - **At 100x scale / production:** Swap Redis Streams for **Kafka** (partitioned by `account_id`) + ClickHouse/Postgres sinks with `session_id` deduplication; load models from MLflow/S3; add `XAUTOCLAIM` PEL reaper, Prometheus metrics (`XPENDING`, DLQ rate, latency), JSON logs, and Redis TLS/ACL.
