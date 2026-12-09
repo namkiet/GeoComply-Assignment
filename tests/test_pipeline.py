@@ -519,6 +519,15 @@ def test_pel_recovery_reconnect_and_concurrent_workers_with_inspect(
     assert run_consumer(pel_cfg, redis_client=fake) == {"scored": 2, "dlq": 0, "total": 2}
     assert fake.xpending("sessions:raw", "scorer-group")["pending"] == 0
 
+    # 1b. Idempotent crash recovery: if SIGKILL hit after file flush and before XACK, PEL redelivery writes zero duplicates
+    fake.pending[("sessions:raw", "scorer-group", "scorer-test")] = [
+        ("1-0", {"session_id": r0["session_id"], "payload": json.dumps(r0)}),
+    ]
+    assert run_consumer(pel_cfg, redis_client=fake) == {"scored": 0, "dlq": 0, "total": 0}
+    assert fake.xpending("sessions:raw", "scorer-group")["pending"] == 0
+    recovered_df = pd.read_csv(pel_cfg.output_scored_path)
+    assert len(recovered_df) == 2 and recovered_df["session_id"].nunique() == 2
+
     # 2. Concurrent scaled workers write 1 clean CSV header and inspect_outputs succeeds
     shared_fake = _FakeRedis()
     batch_csv = tmp_path / "batch20.csv"

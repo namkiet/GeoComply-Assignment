@@ -348,6 +348,35 @@ def _trim_acked_stream(
             client.xdel(stream_key, *(mid for mid, _ in old))
 
 
+def _load_existing_scored_ids(path: Path) -> set[str]:
+    """Load already-written session_ids so PEL redelivery after SIGKILL stays idempotent."""
+    if not path.exists() or path.stat().st_size == 0:
+        return set()
+    ids: set[str] = set()
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            sid = str(row.get("session_id") or "").strip()
+            if sid:
+                ids.add(sid)
+    return ids
+
+
+def _load_existing_dlq_ids(path: Path) -> set[str]:
+    if not path.exists() or path.stat().st_size == 0:
+        return set()
+    ids: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            sid = str(json.loads(line).get("session_id") or "").strip()
+        except json.JSONDecodeError:
+            continue
+        if sid:
+            ids.add(sid)
+    return ids
+
+
 def run_consumer(
     cfg: Config | None = None,
     redis_client: Any = None,
@@ -373,6 +402,9 @@ def run_consumer(
 
     cfg.output_scored_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.output_dlq_path.parent.mkdir(parents=True, exist_ok=True)
+    # shortcut: in-memory seen-id sets from local files; use DB upsert key at multi-node scale
+    seen_scored_ids = _load_existing_scored_ids(cfg.output_scored_path)
+    seen_dlq_ids = _load_existing_dlq_ids(cfg.output_dlq_path)
 
     scored_count = 0
     dlq_count = 0
@@ -464,7 +496,24 @@ def run_consumer(
                     batch_ids.append(msg_id)
 
             scored_rows, infer_dlq = _score_batch_rows(prepared_valid, model, model_version)
-            all_dlq = [*batch_dlq, *infer_dlq]
+            new_scored: list[dict[str, Any]] = []
+            for row in scored_rows:
+                sid = row["session_id"]
+                if sid and sid in seen_scored_ids:
+                    continue
+                if sid:
+                    seen_scored_ids.add(sid)
+                new_scored.append(row)
+            scored_rows = new_scored
+
+            all_dlq: list[dict[str, Any]] = []
+            for entry in (*batch_dlq, *infer_dlq):
+                sid = str(entry.get("session_id") or "")
+                if sid and sid in seen_dlq_ids:
+                    continue
+                if sid:
+                    seen_dlq_ids.add(sid)
+                all_dlq.append(entry)
 
             if all_dlq:
                 try:
