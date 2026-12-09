@@ -22,6 +22,7 @@ except ImportError:  # Windows local test runs
     fcntl = None  # type: ignore[assignment]
 
 import joblib
+import numpy as np
 import pandas as pd
 import redis
 
@@ -41,6 +42,7 @@ SCORED_FIELDNAMES = [
     "account_id",
     "event_ts",
     "risk_score",
+    "top_reasons",
     "model_version",
     "scored_at",
 ]
@@ -211,6 +213,7 @@ def _build_scored_record(
     risk_score: float,
     model_version: str,
     now_iso: str,
+    top_reasons: str = "",
 ) -> dict[str, Any]:
     if not math.isfinite(risk_score) or not (0.0 <= risk_score <= 1.0):
         raise ValueError(f"Non-probability risk_score={risk_score}")
@@ -219,9 +222,41 @@ def _build_scored_record(
         "account_id": str(raw_record["account_id"]),
         "event_ts": str(raw_record["event_ts"]),
         "risk_score": round(risk_score, 6),
+        "top_reasons": top_reasons,
         "model_version": model_version,
         "scored_at": now_iso,
     }
+
+
+def _predict_with_reasons(
+    model: Any,
+    df: pd.DataFrame,
+    top_k: int = 3,
+) -> tuple[np.ndarray, list[str]]:
+    """Score batch and extract top-k positive log-odds feature contributions for linear pipelines."""
+    steps = getattr(model, "named_steps", None)
+    if not (isinstance(steps, dict) and "prep" in steps and "clf" in steps and hasattr(steps["clf"], "coef_")):
+        probs = np.asarray(model.predict_proba(df)[:, 1], dtype=float)
+        return probs, [""] * len(df)
+
+    prep, clf = steps["prep"], steps["clf"]
+    x_trans = prep.transform(df)
+    if hasattr(x_trans, "toarray"):
+        x_trans = x_trans.toarray()
+    x_arr = np.asarray(x_trans, dtype=float)
+    probs = np.asarray(clf.predict_proba(x_arr)[:, 1], dtype=float)
+
+    names = [str(n).split("__", 1)[-1] for n in prep.get_feature_names_out()]
+    contribs = x_arr * np.asarray(clf.coef_[0], dtype=float)
+    reasons: list[str] = []
+    for row in contribs:
+        pos_idx = np.flatnonzero(row > 0.0)
+        if len(pos_idx) == 0:
+            reasons.append("")
+            continue
+        top_idx = pos_idx[np.argsort(row[pos_idx])[::-1][:top_k]]
+        reasons.append(";".join(f"{names[i]}:+{row[i]:.2f}" for i in top_idx))
+    return probs, reasons
 
 
 def _score_batch_rows(
@@ -234,10 +269,10 @@ def _score_batch_rows(
         return [], []
     try:
         batch_df = pd.DataFrame([item[1] for item in prepared], columns=list(ALL_FEATURE_COLS))
-        probs = model.predict_proba(batch_df)[:, 1]
+        probs, reasons = _predict_with_reasons(model, batch_df)
         scored_rows = [
-            _build_scored_record(raw_rec, float(prob), model_version, now_iso)
-            for (raw_rec, _feats, now_iso), prob in zip(prepared, probs)
+            _build_scored_record(raw_rec, float(prob), model_version, now_iso, top_reasons)
+            for (raw_rec, _feats, now_iso), prob, top_reasons in zip(prepared, probs, reasons)
         ]
         return scored_rows, []
     except Exception:
@@ -246,8 +281,8 @@ def _score_batch_rows(
         for raw_rec, feats, now_iso in prepared:
             try:
                 row_df = pd.DataFrame([feats], columns=list(ALL_FEATURE_COLS))
-                risk_score = float(model.predict_proba(row_df)[0, 1])
-                scored_rows.append(_build_scored_record(raw_rec, risk_score, model_version, now_iso))
+                probs, reasons = _predict_with_reasons(model, row_df)
+                scored_rows.append(_build_scored_record(raw_rec, float(probs[0]), model_version, now_iso, reasons[0]))
             except Exception as exc:
                 dlq_rows.append(
                     _make_dlq_entry(

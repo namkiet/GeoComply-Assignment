@@ -20,7 +20,13 @@ import redis
 
 from src.config import Config, load_config
 from src.dashboard import _ReplayState, make_handler
-from src.pipeline.consumer import _score_batch_rows, load_and_validate_model, run_consumer, score_raw_message
+from src.pipeline.consumer import (
+    _predict_with_reasons,
+    _score_batch_rows,
+    load_and_validate_model,
+    run_consumer,
+    score_raw_message,
+)
 from src.pipeline.inspect_output import inspect_outputs
 from src.pipeline.producer import connect_redis, replay_stream
 from src.ui_data import build_dashboard_payload
@@ -290,6 +296,8 @@ def test_full_stream_replay_end_to_end_with_fake_redis(tmp_path: Path):
     assert scored_df["session_id"].nunique() == 4422
     assert scored_df["risk_score"].notna().all()
     assert ((scored_df["risk_score"] >= 0.0) & (scored_df["risk_score"] <= 1.0)).all()
+    high_risk = scored_df[scored_df["risk_score"] >= 0.5]
+    assert len(high_risk) > 0 and high_risk["top_reasons"].fillna("").str.contains(r":\+").all()
 
     dlq_entries = [json.loads(line) for line in cfg.output_dlq_path.read_text(encoding="utf-8").splitlines()]
     assert len(dlq_entries) == 8
@@ -380,7 +388,29 @@ def test_batch_inference_fallback_isolates_single_bad_row():
     ]
     scored, dlq = _score_batch_rows(prepared, _NanOnSecondModel(), "stub-v1")
     assert [r["session_id"] for r in scored] == ["s_ok_1", "s_ok_2"]
+    assert all(r["top_reasons"] == "" for r in scored)
     assert len(dlq) == 1 and dlq[0]["session_id"] == "s_bad" and dlq[0]["error_category"] == "inference_error"
+
+
+def test_predict_with_reasons_matches_pipeline_proba_and_log_odds_drivers():
+    from src.features import ALL_FEATURE_COLS, extract_session_features
+
+    model = joblib.load("artifacts/model.joblib")
+    raw_df = pd.read_csv("data/stream_sessions.csv")
+    sample = raw_df[raw_df["session_id"].isin({"h_002008", "h_003180", "h_000001"})].to_dict(orient="records")
+    feat_df = pd.DataFrame([extract_session_features(r) for r in sample], columns=list(ALL_FEATURE_COLS))
+
+    probs, reasons = _predict_with_reasons(model, feat_df, top_k=3)
+    expected_probs = model.predict_proba(feat_df)[:, 1]
+    assert np.allclose(probs, expected_probs, atol=1e-12)
+
+    for row_idx, reason_str in enumerate(reasons):
+        if probs[row_idx] >= 0.5:
+            parts = reason_str.split(";")
+            assert 1 <= len(parts) <= 3
+            vals = [float(p.split(":+")[1]) for p in parts]
+            assert vals == sorted(vals, reverse=True)
+            assert all(v > 0.0 for v in vals)
 
 
 def test_startup_timeout_connect_failure_and_replay_throttle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

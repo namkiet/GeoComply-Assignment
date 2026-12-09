@@ -26,9 +26,13 @@ def inspect_outputs(cfg: Config | None = None) -> None:
             )
             print(f"Flagged >=0.5: {(scores >= 0.5).sum()} ({(scores >= 0.5).mean():.2%})")
             print("\nTop 10 highest-risk sessions:")
+            cols = ["session_id", "account_id", "event_ts", "risk_score", "model_version"]
+            if "top_reasons" in df.columns:
+                cols.append("top_reasons")
             print(
                 df.sort_values("risk_score", ascending=False)
-                .head(10)[["session_id", "account_id", "event_ts", "risk_score", "model_version"]]
+                .head(10)[cols]
+                .fillna("")
                 .to_string(index=False)
             )
     else:

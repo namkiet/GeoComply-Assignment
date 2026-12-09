@@ -210,6 +210,7 @@ def _summarize_scored_csv(path: Path) -> dict[str, Any]:
                 "account_id": str(r["account_id"]),
                 "event_ts": str(r["event_ts"]),
                 "risk_score": round(float(r["risk_score"]), 6),
+                "top_reasons": "" if pd.isna(r.get("top_reasons")) else str(r.get("top_reasons", "")),
                 "model_version": str(r.get("model_version", "")),
             }
             for _, r in top_sess.iterrows()
@@ -568,7 +569,9 @@ function renderTables() {{
 
   if (ACTIVE_TAB === "sessions") {{
     const rows = ((STATE.scored && STATE.scored.top_sessions) || []).filter(r =>
-      !q || r.session_id.toLowerCase().includes(q) || r.account_id.toLowerCase().includes(q)
+      !q || r.session_id.toLowerCase().includes(q)
+        || r.account_id.toLowerCase().includes(q)
+        || String(r.top_reasons || "").toLowerCase().includes(q)
     );
     if (!rows.length) {{
       root.innerHTML = `<div class="sub">No matching scored sessions.</div>`;
@@ -576,7 +579,7 @@ function renderTables() {{
     }}
     root.innerHTML = `
       <table>
-        <thead><tr><th>session_id</th><th>account_id</th><th>event_ts</th><th>risk_score</th><th>status</th></tr></thead>
+        <thead><tr><th>session_id</th><th>account_id</th><th>event_ts</th><th>risk_score</th><th>top_reasons</th><th>status</th></tr></thead>
         <tbody>
           ${{rows.map(r => `
             <tr>
@@ -584,6 +587,7 @@ function renderTables() {{
               <td><code>${{esc(r.account_id)}}</code></td>
               <td>${{esc(r.event_ts)}}</td>
               <td><strong>${{Number(r.risk_score).toFixed(6)}}</strong></td>
+              <td><code>${{esc(r.top_reasons || "-")}}</code></td>
               <td><span class="pill ${{r.risk_score >= 0.5 ? 'pill-high' : 'pill-low'}}">${{r.risk_score >= 0.5 ? 'HIGH RISK' : 'NORMAL'}}</span></td>
             </tr>`).join("")}}
         </tbody>
