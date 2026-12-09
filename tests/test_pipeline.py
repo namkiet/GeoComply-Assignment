@@ -27,7 +27,7 @@ from src.pipeline.consumer import (
     run_consumer,
     score_raw_message,
 )
-from src.pipeline.inspect_output import inspect_outputs
+from src.pipeline.inspect_output import DRIFT_FEATURES, compute_drift_report, compute_psi, inspect_outputs
 from src.pipeline.producer import connect_redis, replay_stream
 from src.ui_data import build_dashboard_payload
 
@@ -557,6 +557,24 @@ def test_pel_recovery_reconnect_and_concurrent_workers_with_inspect(
     inspect_outputs(base_cfg)
     out_text = capsys.readouterr().out
     assert "Total rows : 20" in out_text
+    assert "Feature Drift (Train vs Stream PSI)" in out_text
+
+
+def test_compute_psi_and_train_stream_drift_report():
+    rng = np.random.default_rng(42)
+    base = rng.normal(loc=0.0, scale=1.0, size=5000)
+    same = rng.normal(loc=0.0, scale=1.0, size=5000)
+    shifted = rng.normal(loc=1.5, scale=1.0, size=5000)
+
+    assert compute_psi(base, same) < 0.05
+    assert compute_psi(base, shifted) >= 0.25
+    # Handles heavily tied discrete values (e.g., retry_count mostly 0)
+    zeros = np.array([0.0] * 800 + [1.0] * 150 + [2.0] * 50)
+    assert compute_psi(zeros, zeros) == pytest.approx(0.0, abs=1e-9)
+
+    report = compute_drift_report(Path("data/sessions_train.csv"), Path("data/stream_sessions.csv"))
+    assert [r["feature"] for r in report] == list(DRIFT_FEATURES)
+    assert all(np.isfinite(r["psi"]) and r["psi"] >= 0.0 for r in report)
 
 
 def test_consumer_logs_active_throughput_e2e_latency_and_pipelines_dlq(
