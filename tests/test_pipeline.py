@@ -539,12 +539,17 @@ def test_pel_recovery_reconnect_and_concurrent_workers_with_inspect(
     assert replay_stream(base_cfg, redis_client=shared_fake) == 20
 
     lock = threading.Lock()
+    start_barrier = threading.Barrier(2)
+    started_consumers: set[str] = set()
     orig_read = shared_fake.xreadgroup
     orig_ack = shared_fake.xack
 
-    def _sync_read(*args: Any, **kwargs: Any):
+    def _sync_read(groupname: str, consumername: str, streams: dict[str, str], **kwargs: Any):
+        if streams.get("sessions:raw") == ">" and consumername not in started_consumers:
+            started_consumers.add(consumername)
+            start_barrier.wait(timeout=5.0)
         with lock:
-            return orig_read(*args, **kwargs)
+            return orig_read(groupname, consumername, streams, **kwargs)
 
     def _sync_ack(*args: Any, **kwargs: Any):
         with lock:
