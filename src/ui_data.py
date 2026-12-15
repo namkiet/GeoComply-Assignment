@@ -345,9 +345,16 @@ def render_dashboard_html(payload: dict[str, Any]) -> str:
     padding: 7px 11px; border-radius: 8px; font-size: 13px; width: 260px; max-width: 100%;
   }}
   pre {{
-    margin: 6px 0 0; padding: 10px; background: #0a0f1d; border: 1px solid var(--border);
-    border-radius: 8px; font-size: 11px; overflow-x: auto; color: #b9c8e4;
+    margin: 6px 0 0; padding: 10px 12px; background: #0a0f1d; border: 1px solid var(--border);
+    border-radius: 8px; font-size: 11px; line-height: 1.45; overflow-x: auto; color: #b9c8e4;
     white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; max-width: 100%;
+  }}
+  .json-key {{ color: #7dd3fc; }}
+  .json-str {{ color: #86efac; }}
+  .json-num {{ color: #fcd34d; }}
+  .json-err-line {{
+    display: inline-block; width: 100%; background: rgba(255,92,119,0.16);
+    border-left: 2px solid var(--danger); padding-left: 5px; margin-left: -7px; border-radius: 3px;
   }}
   .bar-row {{ display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 12px; }}
   .bar-label {{ width: 155px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }}
@@ -444,6 +451,39 @@ function toggleDlqRecord(el) {{
   const sid = el.dataset.sid || "";
   if (el.open) OPEN_DLQ_RECORDS.add(sid);
   else OPEN_DLQ_RECORDS.delete(sid);
+}}
+
+function formatRawRecordHtml(raw, badField) {{
+  let obj = raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {{
+    obj = {{ ...raw }};
+    if (typeof obj.sensor_payload === "string") {{
+      try {{ obj.sensor_payload = JSON.parse(obj.sensor_payload); }} catch (_e) {{}}
+    }}
+  }}
+  const pretty = JSON.stringify(obj, null, 2) || "";
+  const rootField = badField ? String(badField).split(".")[0] : "";
+  const errPrefix = rootField ? `"${{rootField}}":` : "";
+  return pretty.split("\\n").map(line => {{
+    const trimmed = line.trimStart();
+    let html = esc(line).replace(
+      /^(\\s*)(&quot;[^&]*?&quot;)(\\s*:)(.*)$/,
+      (_m, indent, key, colon, rest) => {{
+        const styledRest = rest.replace(
+          /^(\\s*)(&quot;.*&quot;|true|false|null|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)(,?)$/,
+          (_m2, sp, val, comma) => {{
+            const cls = val.startsWith("&quot;") ? "json-str" : "json-num";
+            return `${{sp}}<span class="${{cls}}">${{val}}</span>${{comma}}`;
+          }}
+        );
+        return `${{indent}}<span class="json-key">${{key}}</span>${{colon}}${{styledRest}}`;
+      }}
+    );
+    if (errPrefix && trimmed.startsWith(errPrefix)) {{
+      html = `<span class="json-err-line">${{html}}</span>`;
+    }}
+    return html;
+  }}).join("\\n");
 }}
 
 function renderSparkline(history) {{
@@ -656,7 +696,7 @@ function renderTables() {{
                 <div>${{esc(e.error_detail)}}</div>
                 <details data-sid="${{esc(e.session_id)}}" ${{OPEN_DLQ_RECORDS.has(String(e.session_id)) ? "open" : ""}} ontoggle="toggleDlqRecord(this)">
                   <summary style="cursor:pointer;color:var(--muted);font-size:12px;">Inspect raw record</summary>
-                  <pre>${{esc(JSON.stringify(e.raw_record, null, 2))}}</pre>
+                  <pre>${{formatRawRecordHtml(e.raw_record, e.field)}}</pre>
                 </details>
               </td>
             </tr>`).join("")}}
