@@ -325,6 +325,12 @@ def render_dashboard_html(payload: dict[str, Any]) -> str:
   .group-pill.active {{ border-color: var(--warn); background: rgba(245,185,66,0.16); color: var(--warn); }}
   table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
   th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }}
+  td {{ vertical-align: top; }}
+  .dlq-table {{ table-layout: fixed; }}
+  .dlq-table th:nth-child(1) {{ width: 110px; }}
+  .dlq-table th:nth-child(2) {{ width: 205px; }}
+  .dlq-table th:nth-child(3) {{ width: 155px; }}
+  .dlq-table td {{ overflow-wrap: anywhere; }}
   th {{ color: var(--muted); font-weight: 600; font-size: 12px; }}
   tr:hover td {{ background: rgba(255,255,255,0.02); }}
   .pill {{
@@ -341,6 +347,7 @@ def render_dashboard_html(payload: dict[str, Any]) -> str:
   pre {{
     margin: 6px 0 0; padding: 10px; background: #0a0f1d; border: 1px solid var(--border);
     border-radius: 8px; font-size: 11px; overflow-x: auto; color: #b9c8e4;
+    white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; max-width: 100%;
   }}
   .bar-row {{ display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 12px; }}
   .bar-label {{ width: 155px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }}
@@ -408,6 +415,7 @@ def render_dashboard_html(payload: dict[str, Any]) -> str:
 let STATE = {data_json};
 let ACTIVE_TAB = "sessions";
 let DLQ_CAT_FILTER = "ALL";
+const OPEN_DLQ_RECORDS = new Set();
 let POLL_MS = 1500;
 let POLL_TIMER = null;
 
@@ -430,6 +438,12 @@ function switchTab(name, el) {{
 function setDlqCategory(cat) {{
   DLQ_CAT_FILTER = cat;
   renderTables();
+}}
+
+function toggleDlqRecord(el) {{
+  const sid = el.dataset.sid || "";
+  if (el.open) OPEN_DLQ_RECORDS.add(sid);
+  else OPEN_DLQ_RECORDS.delete(sid);
 }}
 
 function renderSparkline(history) {{
@@ -630,7 +644,7 @@ function renderTables() {{
       return;
     }}
     root.innerHTML = pillsHtml + `
-      <table>
+      <table class="dlq-table">
         <thead><tr><th>session_id</th><th>error_category</th><th>field</th><th>error_detail &amp; raw payload</th></tr></thead>
         <tbody>
           ${{entries.map(e => `
@@ -640,7 +654,8 @@ function renderTables() {{
               <td><span class="pill pill-field">${{esc(e.field)}}</span></td>
               <td>
                 <div>${{esc(e.error_detail)}}</div>
-                <details><summary style="cursor:pointer;color:var(--muted);font-size:12px;">Inspect raw record</summary>
+                <details data-sid="${{esc(e.session_id)}}" ${{OPEN_DLQ_RECORDS.has(String(e.session_id)) ? "open" : ""}} ontoggle="toggleDlqRecord(this)">
+                  <summary style="cursor:pointer;color:var(--muted);font-size:12px;">Inspect raw record</summary>
                   <pre>${{esc(JSON.stringify(e.raw_record, null, 2))}}</pre>
                 </details>
               </td>
